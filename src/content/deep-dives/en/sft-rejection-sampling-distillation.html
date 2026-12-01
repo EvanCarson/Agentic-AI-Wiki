@@ -2,58 +2,96 @@
   <div class="phase-num">T5</div>
   <div class="week">Deep Dive · Training Agentic Models</div>
   <h2>SFT, rejection sampling, and distillation: bootstrap data before you reach for RL.</h2>
-  <p class="goal">Between "prompt it" and "run RL" sits a family of supervised techniques that quietly solve most agentic training problems: SFT on demonstrations, rejection sampling / best-of-N to manufacture a better SFT set than you could collect by hand, expert iteration to compound that improvement, and distillation to fold a strong-but-expensive agent into a cheap one. These methods give you much of RL's outcome with a fraction of its instability. This essay is when and how to use each.</p>
+  <p class="goal">The cheapest post-training recipe of 2024 — sample a frontier model, keep the good trajectories, fine-tune on them — has been closed from two directions at once: no major reasoning API returns its raw chain of thought any more, and every major provider's terms forbid training a competing model on its output. What survives is the step that never needed a teacher. Rejection sampling against your own verifier is now the load-bearing technique, and your verifier, not your teacher, is the thing worth spending on.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
     <h3>SFT is imitation, and imitation has a hard ceiling</h3>
-    <p>SFT maximizes the likelihood of demonstrated trajectories. Its ceiling is exactly the quality of the demonstrations: it will faithfully reproduce the demonstrator's reasoning, its shortcuts, and its mistakes, and it will not invent a strategy absent from the data. The entire game of advanced supervised training is therefore one question: <strong>where do better demonstrations come from</strong> when human-collected ones are scarce, inconsistent, or capped at human skill?</p>
+
+    <p>Supervised fine-tuning maximises the likelihood of demonstrated trajectories. Its ceiling is exactly the quality of the demonstrations: it will faithfully reproduce the demonstrator's reasoning, its shortcuts, and its mistakes, and it will not invent a strategy absent from the data. The whole game of advanced supervised training is therefore one question — <strong>where do better demonstrations come from</strong> when human-collected ones are scarce, inconsistent, or capped at human skill?</p>
+
+    <p>There are exactly three answers, and they form a sequence rather than a menu. You can filter the model's own samples (rejection sampling). You can do that repeatedly so each round samples from a stronger prior (expert iteration). Or you can take someone else's trajectories (distillation). The first two need a verifier. The third needs access to a teacher — and that is the one that changed.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
     <h3>Rejection sampling: let the model write its own training set</h3>
-    <p>The key move: a model is often capable of <em>occasionally</em> producing an excellent trajectory even if it usually does not. Sample N trajectories per task, filter to the ones that a verifier or reward model says are good, and SFT on the survivors. You have manufactured a training set above the model's <em>average</em> behavior using its own <em>best</em> behavior.</p>
+
+    <p>The key move: a model is often capable of <em>occasionally</em> producing an excellent trajectory even if it usually does not. Sample N trajectories per task, filter to the ones a verifier says are good, and SFT on the survivors. You have manufactured a training set above the model's <em>average</em> behaviour using its own <em>best</em> behaviour.</p>
+
 <pre class="standalone"><span class="c-cm"># Rejection sampling / best-of-N -> new SFT set</span>
 cands = [<span class="c-fn">sample</span>(model, task) <span class="c-kw">for</span> _ <span class="c-kw">in</span> <span class="c-fn">range</span>(N)]
 good  = [c <span class="c-kw">for</span> c <span class="c-kw">in</span> cands <span class="c-kw">if</span> <span class="c-fn">verify</span>(c)]   <span class="c-cm"># keep only passing</span>
 <span class="c-fn">sft</span>(model, good)                            <span class="c-cm"># imitate your own best</span></pre>
-    <div class="callout tip"><p>Rejection sampling is the highest-leverage, lowest-risk technique in this whole essay. It needs only a verifier and sampling — no RL loop, no value function, no KL tuning — and captures much of the gain teams reach for PPO to get. Try it before any RL.</p></div>
+
+    <p>The technique has a paper trail worth knowing, because the names are used loosely. STaR (Zelikman et al., March 2022) adds a step plain rejection sampling lacks: when the sampled answer is wrong, re-generate the rationale <em>given</em> the correct answer — hindsight, which recovers hard examples the filter would otherwise delete. Rejection-sampling fine-tuning, or RFT (Yuan et al., August 2023), is the non-iterative form, and its finding is the practically useful one: the key factor influencing RFT performance is the amount of <em>distinct</em> reasoning paths, not the number of samples. Collecting rejection samples across several models pushed LLaMA-7B to 49.3% on GSM8K against 35.9% for plain SFT. The same paper notes RFT brings more improvement to weaker models — which is why it is the right first move on a small open-weight base and a smaller one on a frontier checkpoint.</p>
+
+    <p>This is not a research curiosity. Llama 2's post-training used two algorithms, PPO and rejection-sampling fine-tuning, and the paper states that until its fourth RLHF iteration <em>only</em> rejection sampling was used — applied to the 70B model alone, with the smaller models distilled from it. Llama 3 kept it in the loop: sample K outputs per prompt, typically 10 to 30, pick the best with a reward model, and iterate SFT → rejection sampling → DPO across rounds.</p>
+
+    <div class="callout tip">
+      <p>Budget rejection sampling from the yield, not from N. If your per-task pass rate is p and you want M accepted trajectories, you will generate about M/p and throw away the rest — at p = 0.15 that is roughly seven generations per keeper. The spend is therefore set by your current pass rate, which is also the number that falls as the technique works. Price the first round, not the steady state. See <a class="xref" href="/deep-dives/training-agentic-models/environment-engineering-for-rl">environment engineering</a> for why rollout time, not gradient time, is what you are actually buying.</p>
+    </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>Expert iteration: compound the bootstrap</h3>
-    <p>Do it again. SFT on the filtered best raises the model's average; now its best-of-N is better still; filter and SFT again. Each round, the policy distills its own search into its weights, and the next round's sampling starts from a stronger prior. This is expert iteration (a.k.a. STaR / self-taught reasoning): a poor man's RL that often closes most of the gap to PPO on verifiable tasks.</p>
+    <h3>Expert iteration: compound the bootstrap, and watch what it deletes</h3>
+
+    <p>Do it again. SFT on the filtered best raises the model's average; now its best-of-N is better still; filter and SFT again. Each round the policy distils its own search into its weights, and the next round's sampling starts from a stronger prior.</p>
+
 <pre class="standalone"><span class="c-cm"># Expert iteration: search, distill, repeat</span>
 <span class="c-kw">for</span> round <span class="c-kw">in</span> <span class="c-fn">range</span>(K):
     good = <span class="c-fn">filter</span>(<span class="c-fn">sample_many</span>(model, tasks), verify)
     model = <span class="c-fn">sft</span>(model, good)        <span class="c-cm"># next round samples from a better prior</span></pre>
-    <p>The relationship to RL is precise: rejection-sampling + SFT is RL with a degenerate, hard-thresholded advantage and no exploration bonus. It is more stable, far easier to debug, and the correct first thing to try when a verifier exists.</p>
+
+    <p>The relationship to RL is precise, and a 2025 analysis makes it formal: under its stated structural assumptions the GRPO objective reduces to filtered iterative SFT — an on-policy variant of supervised fine-tuning. Expert iteration is not an approximation of RL so much as a sibling of it with the exploration machinery removed.</p>
+
+    <p>What it deletes is the part to watch. A success filter keeps trajectories that worked and discards the ones that recovered, failed, or did something unusual — and those are a real part of the behaviour distribution. One 2026 agentic result is worth carrying as a warning: training on rejection-sampled data raised validation reward while collapsing the model's tool-calling rate from 83% to 52%, and the fix was mixing the original data back in rather than filtering harder. Narrowing is the characteristic failure of this family, and it shows up as a metric going the right way while a behaviour you were not measuring disappears. <a class="xref" href="/deep-dives/training-agentic-models/gold-history-and-turn-metrics">Gold history and the turn metric</a> is the same hazard seen from the evaluation side.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 4</div>
-    <h3>Distillation: fold a strong agent into a cheap one</h3>
-    <p>Distillation trains a smaller/cheaper student on a stronger teacher's trajectories. Crucially, what transfers is the teacher's <em>behavior on your task distribution</em> — its tool-use patterns, reasoning structure, and recovery moves — not generic capability. The teacher can be a frontier model, an expensive ensemble, or your own slow best-of-N pipeline collapsed into a single fast forward pass.</p>
-    <div class="callout warn"><p>Distillation copies the teacher's failure modes and biases as faithfully as its strengths, and the student inherits a capability ceiling at the teacher's level. It also raises licensing/ToS questions when the teacher is a third-party API — settle that before you build a pipeline on it.</p></div>
+    <h3>Distillation: the teacher's trajectory is no longer on offer</h3>
+
+    <p>Distillation trains a smaller or cheaper student on a stronger teacher's trajectories. What transfers is the teacher's <em>behaviour on your task distribution</em> — its tool-use patterns, reasoning structure, and recovery moves — not generic capability. In 2024 the teacher was an API call away. As of late 2026 two things stand in the way, and both are load-bearing.</p>
+
+    <p><strong>The reasoning trace is not returned.</strong> Every major reasoning API now hands back a derivative rather than the thing itself. OpenAI's documentation states that reasoning tokens are not visible via the API while still occupying context and being billed as output tokens; summaries are opt-in, and the encrypted form is available only in a stateless configuration. Anthropic returns a summary of thinking on Claude 4 and later, with a cryptographic <code class="inline">signature</code> on each block and a <code class="inline">redacted_thinking</code> variant that is encrypted and not human-readable. Gemini exposes thought summaries behind a flag and a <code class="inline">thoughtSignature</code> described as an encrypted representation of reasoning state. Microsoft's Azure documentation is the bluntest about intent: attempts to extract raw reasoning by methods other than the summary parameter "are not supported, may violate the Acceptable Use Policy, and may result in throttling or suspension." The details are in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/reasoning-summaries-and-encrypted-traces">reasoning summaries and encrypted traces</a>; the consequence here is that a teacher's <em>process</em> is no longer a thing you can collect, only its final answers and tool calls.</p>
+
+    <p><strong>The terms forbid it, and enforcement is now documented.</strong> OpenAI's Terms of Use prohibit using Output "to develop models that compete with OpenAI," and its business terms extend that to any competing AI model. Anthropic's commercial terms say a customer "may not and must not attempt to … access the Services to build a competing product or service, including to train competing AI models," while a support article carves out non-competing machine-learning uses — sentiment classifiers, categorisation, summarisation tools — as permitted. Google's Gemini API additional terms bar developing competing models and attempting to replicate any component of the service. These clauses existed before; what is new is a public account of enforcement. In February 2026 Anthropic published that it had traced over 16 million exchanges with Claude through approximately 24,000 fraudulent accounts to three named labs, in violation of its terms and regional access restrictions, and described classifiers and behavioural fingerprinting as the countermeasures. Those are Anthropic's allegations rather than adjudicated findings — but the detection capability they describe is the operative fact for anyone planning a pipeline.</p>
+
+    <div class="callout warn">
+      <p>Distillation from a third-party API is now a compliance decision before it is a technical one, and the technical half has been hollowed out anyway. If you are distilling an <strong>open-weight</strong> teacher you own or whose licence permits it, none of the above applies and the technique is as good as it ever was — which is very good. Draw that line explicitly in your design doc, because the two cases share a name and nothing else.</p>
+    </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 5</div>
-    <h3>How to choose among them</h3>
-    <ul>
-      <li><strong>SFT</strong> — you already have good trajectories. Fastest path, ceiling = data quality.</li>
-      <li><strong>Rejection sampling</strong> — you have a verifier and a model that <em>sometimes</em> succeeds. Manufactures a better SFT set; the default bootstrap.</li>
-      <li><strong>Expert iteration</strong> — rejection sampling worked once and is still improving round-over-round. Compound it until it plateaus.</li>
-      <li><strong>Distillation</strong> — a strong teacher exists and you need it cheaper or smaller. Behavior transfer, not magic.</li>
-      <li><strong>RL (T3)</strong> — only after the above plateau and the residual gap justifies the instability and infra.</li>
-    </ul>
+    <h3>DeepSeek-R1 is the proof of the order, not the exception to it</h3>
+
+    <p>The most-cited distillation result of the period is usually read as evidence that distillation replaced rejection sampling. The paper says the opposite. R1's supervised corpus of roughly 800,000 samples — 804,745 in the table — was built by generating reasoning trajectories through <em>rejection sampling from a first-stage RL checkpoint</em>, keeping only correct responses, plus about 200,000 non-reasoning samples reused from an earlier SFT pipeline. The distillation step then fine-tuned Qwen-2.5 and Llama bases on that corpus.</p>
+
+    <p>So the pipeline nests: RL produced a checkpoint, rejection sampling harvested it, and distillation consumed the harvest. The published student numbers are strong — R1-Distill-Qwen-32B at 72.6 on AIME 2024, 94.3 on MATH-500 and 57.2 on LiveCodeBench; the 7B student at 55.5 and 92.8 — and they are harness-dependent: an independent reproduction reports 54.0 on AIME 2024 and 91.6 on MATH-500 for the 7B, which is a useful reminder to attribute these to the paper rather than treat them as constants.</p>
+
+    <p>Read as a recipe rather than a result, R1 tells you the ordering holds even at the largest scale anyone has published: the teacher you distil is something you had to build with the earlier techniques first.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 6</div>
-    <h3>When NOT to use these</h3>
-    <p>Rejection sampling and expert iteration are useless without a verifier or a trustworthy reward model — without filtering you are just SFT-ing on average behavior. Distillation is the wrong tool if no model already exhibits the behavior, because there is nothing to copy. And none of these can exceed the best trajectory they were trained on; if you need behavior <em>better than anything currently producible</em>, that is the one case that genuinely requires RL. <strong>Bootstrap with supervision until it plateaus; reach for RL only for the gap supervision provably cannot close.</strong></p>
+    <h3>How much RL you are giving up, honestly</h3>
+
+    <p>The temptation is to claim rejection sampling is as good as RL. The published evidence does not support that, and the claim it does support is more useful.</p>
+
+    <ul>
+      <li><strong>A controlled comparison puts GRPO ahead.</strong> A 2026 study held the prompts, the verifier, the base model and the adapter fixed and compared GRPO against tuned rejection-sampling fine-tuning on a procedural task. GRPO won on every prompt set by 8 to 11 points, and three rounds of iterated RFT recovered 3.2 of a 10.9-point gap — about 30%. Note the task was a counting problem, not an agentic one.</li>
+      <li><strong>Another paper reports the gap as small.</strong> A 2025 minimalist-reasoning study finds its rejection-sampling baseline competitive with GRPO with a "surprisingly small gap" and faster early convergence. Both results can be true: the gap depends on the task, the tuning effort spent on each arm, and how much of the budget goes to sampling.</li>
+      <li><strong>No clean head-to-head exists on a multi-turn tool-use task.</strong> That is worth stating rather than papering over. The agentic-adjacent results point at complementarity instead: rejection-sampled SFT as a warm start expands pass@k coverage on hard problems while RL improves single-pass accuracy.</li>
+      <li><strong>Both are gated by the same artefact.</strong> Whatever the margin, the verifier decides which trajectories survive in one case and what the reward is in the other. Investing in the verifier raises the ceiling of both arms; investing in the algorithm raises one. See <a class="xref" href="/deep-dives/training-agentic-models/reward-design-and-hacking">reward design and hacking</a> for what a weak verifier does to the RL arm, and <a class="xref" href="/deep-dives/training-agentic-models/rlvr-and-grpo-for-agents">RLVR and GRPO for agents</a> for the recipe itself.</li>
+    </ul>
+
+    <div class="callout tip">
+      <p>Run the order, and stop at the first plateau. <strong>SFT</strong> if you already have good trajectories — fastest path, ceiling equals data quality. <strong>Rejection sampling</strong> as soon as you have a verifier and a model that sometimes succeeds; it needs no RL loop, no value function and no KL tuning, and it produces the eval set and the environment you needed anyway. <strong>Expert iteration</strong> while round-over-round gains persist, mixing original data back in to stop the distribution narrowing. <strong>Distillation</strong> only from a teacher you are permitted to copy, which in practice now means an open-weight one. <strong>RL</strong> last, for the residual gap supervision provably cannot close — and budget it knowing a third of its advantage is reachable by iterating the cheaper technique.</p>
+    </div>
+
+    <p>Related: <a class="xref" href="/deep-dives/training-agentic-models/prompt-finetune-or-rl">prompt, fine-tune or RL</a> for the decision one level up, <a class="xref" href="/deep-dives/training-agentic-models/training-on-your-own-traces">training on your own traces</a> for where production data fits in this order, <a class="xref" href="/concepts/distillation-and-quantization">distillation and quantization</a> for the vocabulary, and <a class="xref" href="/concepts/parameter-efficient-fine-tuning">parameter-efficient fine-tuning</a> for how you will actually apply the gradient.</p>
   </div>
 </section>
