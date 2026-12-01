@@ -1,0 +1,104 @@
+<p class="lede">The MCP firewall Microsoft previewed at Ignite 2026 can block one tool on one server by name and leave the server's other tools working — genuinely finer-grained than anything a network control has offered for agent traffic before. It also tells you, in its own documentation, that it cannot see a local MCP server at all: "their traffic doesn't have a network footprint that Global Secure Access can inspect." Both sentences are true, and the gap between them is where your exposure now lives.</p>
+
+<section>
+  <h2>What actually shipped</h2>
+  <p>The MCP firewall is a preview feature of Microsoft Entra's Global Secure Access. Microsoft describes it as "a network-based, identity-centric security control that provides centralized visibility, policy enforcement, and runtime protection for MCP traffic between AI agents and remote MCP servers." The policy objects are servers, tools, resources, prompts, protocols and transports — and the documented worked example is the interesting one: a rule with the action set to Block, a <code>Server URL</code> condition and a <code>Tool name</code> condition, after which you "verify that the tool call is blocked while other tools on the same server continue to work."</p>
+
+  <p>That is a real capability and worth naming precisely. Until now, network-layer control over agent traffic meant allowing or denying a hostname — the same granularity you would apply to any SaaS endpoint, which for an MCP server means all of its tools or none of them. Parsing JSON-RPC 2.0 off the wire and matching on the method's tool name moves the decision boundary from "may this agent talk to GitHub" to "may this agent call <code>delete_repository</code>." That is the distinction <a href="/operations/safety-and-security/egress-control-for-agents">egress control for agents</a> has been unable to make, and it closes a gap that mattered.</p>
+
+  <figure>
+    <img src="/blogs/the-firewall-inspects-the-server-you-call/arch-enforcement-path.svg" alt="Architecture diagram. From an Entra-joined device with the Global Secure Access client, agent traffic goes to Global Secure Access where TLS is terminated, JSON-RPC parsed and a server-URL plus tool-name rule applied, then on to a remote MCP server. The same device also spawns a local MCP server over stdio, whose path has no network footprint and is neither logged nor enforced." width="900" height="500" loading="lazy" />
+    <figcaption>The upper path is inspected. The lower path leaves the same process tree with the same credentials.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Four conditions, and all of them have to hold</h2>
+  <figure>
+    <img src="/blogs/the-firewall-inspects-the-server-you-call/data-coverage-matrix.svg" alt="Four-by-four matrix of agent setups against routed via Global Secure Access, TLS inspected, policy enforced and traffic logged. A remote MCP server on a managed device scores on all four. A Copilot Studio agent is routed and logged without TLS inspection, enforcement undocumented. A remote server on an unmanaged device and a local stdio server score on none." width="900" height="400" loading="lazy" />
+    <figcaption>Read down the first column. Everything else in the table is conditional on it.</figcaption>
+  </figure>
+
+  <p>Enforcement requires, simultaneously: that the MCP server is <strong>remote</strong>; that the transport is <strong>HTTP-based</strong> — streamable HTTP or Server-Sent Events, the two the parser understands; that <strong>TLS is terminated and inspected</strong>, because, in Microsoft's words, "without TLS inspection, Global Secure Access can't parse or enforce MCP policy"; and that the traffic is <strong>routed through Global Secure Access</strong>, which in practice means the client installed on an Entra-joined or hybrid-joined device, under a Conditional Access policy that applies the security profile.</p>
+
+  <p>Each condition is reasonable on its own. Together they describe a specific population: corporate-managed devices talking to MCP servers somebody already knows about. That population is worth protecting and was previously unprotected. It is also not the population that keeps security teams awake.</p>
+
+  <div class="callout">
+    <p>There is one documented exception, and it is pointed. Copilot Studio agents are logged <em>without</em> TLS inspection once the Global Secure Access integration for Copilot Studio is enabled, because that traffic is already routed through Microsoft's own path. The one agent host that gets visibility without an interception appliance is the vendor's.</p>
+  </div>
+</section>
+
+<section>
+  <h2>The stdio server is not an edge case. It is the default shape</h2>
+  <p>Open the MCP configuration of almost any developer's editor or coding CLI and you will find servers declared as a command and a set of arguments: a binary or an <code>npx</code> invocation the host process starts and talks to over stdin and stdout. No socket, no hostname, no TLS, no network footprint. Microsoft's logging documentation states the consequence without hedging: "MCP Logging only captures traffic to remote MCP servers. Local MCP servers running on a device are not visible because their traffic doesn't have a network footprint that Global Secure Access can inspect."</p>
+
+  <p>This matters more than the transport asymmetry suggests, because the local server is not a weaker version of the remote one. It is a stronger one. A remote MCP server reaches whatever its own OAuth grant allows. A local server inherits the process it was spawned from: the developer's filesystem, their shell, their <code>~/.aws</code>, their <code>~/.ssh</code>, their signed-in CLI tokens. The thing the firewall cannot see is the thing with the widest <a href="/concepts/blast-radius">blast radius</a> — a pattern <a href="/operations/safety-and-security/local-mcp-servers-on-the-endpoint">local MCP servers on the endpoint</a> and <a href="/concepts/ambient-authority">ambient authority</a> both describe from first principles, now confirmed by the shape of the first control built for it.</p>
+
+  <p>Microsoft has not missed this, which is the part worth noticing. Local-agent discovery in Microsoft Defender went generally available at the same event, network-level discovery in Global Secure Access is in preview, and Entra Agent ID for discovered local agents is a separate preview that starts with GitHub Copilot CLI and Claude Code. So there are two controls with two boundaries: the network one parses tool calls it can reach, the endpoint one assigns identity to agents it can find. Neither covers the other's territory, and the composition is the customer's problem.</p>
+</section>
+
+<section>
+  <h2>TLS interception is the price, and it is charged in plaintext</h2>
+  <p>To match on a tool name you have to read the JSON-RPC body, and to read the body you have to terminate the agent's TLS session on the corporate path. For ordinary web traffic that trade has been argued for fifteen years. For MCP traffic the payload is different in kind.</p>
+
+  <p>An MCP request carries the tool arguments; the response carries the tool result. In an agent system those are, respectively, the thing the model decided to do with your data and the data itself — the row the agent pulled from the warehouse, the contents of the ticket, the customer record, the body of the email. Enabling MCP enforcement therefore routes your highest-sensitivity agent payloads through an inspection point in cleartext, and creates a log of them. That can absolutely be the right decision. It is not a configuration checkbox, it is a data-protection decision with a <a href="/operations/governance-compliance/data-governance">data-governance</a> owner, and the people who sign off on inspection scope for web browsing have not been asked about this specific category of content before.</p>
+</section>
+
+<section>
+  <h2>Tool names are the finest granularity and the least stable identifier</h2>
+  <p>The rule that makes this feature interesting matches on <code>Tool name</code>. In MCP, the tool list is served by the server at runtime and may change during a session — the protocol has a notification for exactly that. A name is a label the server chooses, not an identifier anyone attests to, and nothing binds today's <code>search_docs</code> to the one you reviewed last quarter.</p>
+
+  <p>So a tool-name allowlist is a policy whose subject can be redefined by the party it constrains. This is the same structure as the rug-pull problem in third-party MCP distribution: approve a server on the strength of its described tools, and the description is mutable afterwards. The firewall does not make that worse, and it does not fix it either — it inherits it, and inherits it at the point where a stale rule now reads as an enforced control rather than an out-of-date spreadsheet.</p>
+
+  <p>The mitigation is unglamorous and already written down elsewhere on this site. Treat the tool catalogue as a versioned artefact with an owner and a review date, per <a href="/operations/agentops/tool-catalog-lifecycle">tool catalog lifecycle</a>; alert on a server whose tool list changes rather than discovering it when a block stops matching; and prefer <a href="/concepts/pinning-and-verification">pinning and verification</a> of server builds over naming their tools. Agent 365's generally available tools registry helps here — it lists the plugins, skills, MCP servers and connectors agents use, and lets an admin see which agents depend on a server before blocking it, which is the dependency question that otherwise turns every enforcement change into an outage.</p>
+</section>
+
+<section>
+  <h2>What to actually do</h2>
+  <p>In rough order of value, and none of it waits on a licence decision.</p>
+  <ul>
+    <li><strong>Inventory by transport, not by server.</strong> Split your MCP estate into remote-over-HTTP and local-over-stdio before evaluating any network control, because the two halves have disjoint enforcement stories. If you do not know the ratio, you do not yet know what this feature would cover.</li>
+    <li><strong>Put the local half on the endpoint.</strong> Identity, discovery and process-level allowlisting are the only controls that reach a stdio server. Defender's generally available local-agent discovery is a starting inventory, not a policy.</li>
+    <li><strong>Decide the TLS question with the data owner.</strong> Scope MCP inspection explicitly rather than inheriting whatever your general web-inspection profile does, and write down what the resulting logs retain.</li>
+    <li><strong>Version the tool catalogue before you write rules against it.</strong> A tool-name rule is only as current as the review that produced the name.</li>
+    <li><strong>Treat preview as preview.</strong> The firewall, network-level agent discovery, shadow-agent governance and Agent ID for local agents are at different maturities; MCP governance through Azure AI Gateway and LiteLLM is in preview while the tools registry is generally available. Pilot the parts that are ready and do not design a control story that depends on the parts that are not.</li>
+  </ul>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Does the MCP firewall cover local MCP servers?</h3>
+  <p>No. Microsoft's documentation states that local MCP servers running on a device are not visible to Global Secure Access because their traffic has no network footprint to inspect. Local agents are addressed by a separate set of endpoint-side previews.</p>
+  <h3>Can it block a single tool rather than a whole server?</h3>
+  <p>Yes. The documented rule shape combines a server-URL condition with a tool-name condition, and the verification step is that the blocked tool fails while the server's other tools keep working.</p>
+  <h3>Do I need TLS inspection?</h3>
+  <p>For enforcement, yes — Microsoft states that without TLS inspection Global Secure Access cannot parse or enforce MCP policy. The one documented exception is Copilot Studio agents, which are logged without TLS inspection when the Global Secure Access integration for Copilot Studio is enabled.</p>
+  <h3>What is the catch with matching on tool names?</h3>
+  <p>Tool names are chosen by the server and the tool list can change at runtime, so a name-based rule can be invalidated by the party it constrains. Version the catalogue and alert on list changes rather than trusting the rule to stay meaningful.</p>
+  <h3>Is this generally available?</h3>
+  <p>The MCP firewall is in preview. Around it, Agent 365's tools registry and Defender's local-agent discovery are generally available, while network-level agent discovery, shadow-agent governance and MCP governance via Azure AI Gateway and LiteLLM are in preview. Check the current stage before committing a design to any one of them.</p>
+  <h3>Does this replace an MCP gateway?</h3>
+  <p>Not for the local half of the estate, and not for anything that needs to rewrite or shape a tool result rather than allow or block it. A network control decides whether a call happens; a gateway sits in the call.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/operations/safety-and-security/local-mcp-servers-on-the-endpoint">Local MCP servers on the endpoint</a> — the half of the estate no network control reaches.</li>
+    <li><a href="/deep-dives/mcp/mcp-enterprise-managed-authorization">MCP enterprise managed authorization</a> — where the authorization decision belongs when the network cannot make it.</li>
+    <li><a href="/deep-dives/mcp/mcp-security-anti-patterns">MCP security anti-patterns</a> — the failure shapes a tool-name rule does not address.</li>
+    <li><a href="/deep-dives/mcp/mcp-tool-poisoning">MCP tool poisoning</a> — why a tool description is not a trustworthy subject for policy.</li>
+    <li><a href="/operations/agentops/tool-catalog-lifecycle">Tool catalog lifecycle</a> — versioning the thing your rules name.</li>
+    <li><a href="/operations/safety-and-security/egress-control-for-agents">Egress control for agents</a> — the hostname-granularity control this improves on.</li>
+    <li><a href="/operations/governance-compliance/agent-inventory-and-registry">Agent inventory and registry</a> — what discovery feeds, and why it is not policy.</li>
+    <li><a href="/concepts/what-is-mcp">What is MCP</a> — the protocol and its two transports, if you are starting here.</li>
+  </ul>
+  <h3>Primary sources:</h3>
+  <ul>
+    <li><a href="https://learn.microsoft.com/en-us/entra/global-secure-access/how-to-configure-mcp-firewall">Configure Global Secure Access MCP firewall</a> — the policy objects, the block-one-tool example and the TLS prerequisite.</li>
+    <li><a href="https://learn.microsoft.com/en-us/entra/global-secure-access/how-to-view-model-context-protocol-logging">View MCP traffic logs in Global Secure Access</a> — the remote-only coverage statement and the Copilot Studio exception.</li>
+    <li><a href="https://news.microsoft.com/events/ignite/2026/book-of-news/">Microsoft Ignite 2026 Book of News</a> — the preview and general-availability stages announced around it.</li>
+    <li><a href="https://modelcontextprotocol.io/specification">Model Context Protocol specification</a> — stdio and streamable HTTP transports, and runtime tool-list changes.</li>
+  </ul>
+</section>
