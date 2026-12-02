@@ -1,0 +1,80 @@
+<section class="phase">
+  <div class="phase-num">C16</div>
+  <div class="week">Deep Dive · MCP</div>
+  <h2>Skills over MCP gives you content integrity and calls it trust &mdash; and the inventory you can scan is not the inventory the server will serve.</h2>
+  <p class="goal">A skill arriving over MCP is a remote document that becomes procedure the moment your model reads it, and SEP-2640 secures it with a per-file <code class="inline">sha256</code> set that proves only one thing: the bytes you got match the bytes the server offered on this call. No signature, no author, no publisher &mdash; and because <code class="inline">skills/get</code> must answer for skills that <code class="inline">skills/list</code> never showed you, enumerating a server does not bound what it can hand your agent. This essay is what the extension actually adds, why reusing Resources was the right call, and the two gaps a reviewer has to close themselves.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>What the extension adds, precisely.</h3>
+    <p>Agent <a class="xref" href="/concepts/agent-skills">skills</a> began as local folders: a directory with a Markdown file whose YAML frontmatter names the skill and says when to load it, plus whatever scripts and references sit beside it. The extension &mdash; identified as <code class="inline">io.modelcontextprotocol/skills</code> &mdash; lets a server deliver that same shape over the wire, so a host that already treats MCP resources as a virtual filesystem can load a served skill the way it loads a local one.</p>
+    <ul>
+      <li><strong><code class="inline">skills/list</code></strong> enumerates the server's skills. Each entry carries the skill's YAML frontmatter, rendered verbatim as JSON, and a complete per-file <code class="inline">sha256</code> resource set for the skill's directory.</li>
+      <li><strong><code class="inline">skills/get</code></strong> returns one skill's entry by URI. The requirement that matters is in STEP 4: it must answer for every skill the server serves, whether or not that skill appears in the listing.</li>
+      <li><strong>The files themselves are Resources.</strong> Each file in a skill's directory is exposed as an MCP resource, conventionally under a <code class="inline">skill://</code> URI. A server declaring this extension must also declare the <code class="inline">resources</code> capability &mdash; the extension is a convention on top of an existing primitive, not a new transport.</li>
+      <li><strong>Directory reads are opt-in and client-gated.</strong> Clients <em>must not</em> call <code class="inline">resources/directory/read</code> against a server that has not declared <code class="inline">directoryRead: true</code>, which keeps a host from walking a tree the server never offered to expose.</li>
+    </ul>
+    <p>Status is the one thing to check rather than inherit from an essay: sources disagree on whether the SEP is final on the extensions track or still beta, while implementations have run ahead of the paperwork &mdash; VS Code 1.148 lists support for representing skills over MCP, and pull requests exist against the C# SDK, FastMCP and the Vercel AI SDK. Read the SEP page for the current state before you plan around it.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Reusing Resources was the right call, and it is why this is cheap to adopt.</h3>
+    <p>The tempting design would have been a new primitive: <code class="inline">skills</code> alongside tools, resources and prompts, with its own fetch semantics. The extension instead maps a skill onto the filesystem abstraction hosts already have. That choice buys three things at once, and it is worth seeing why before you argue with any of its consequences.</p>
+    <p>First, progressive disclosure comes for free. A skill's whole premise is that the model reads the frontmatter cheaply, decides the skill is relevant, and only then pays for the body &mdash; the same economics as <a class="xref" href="/deep-dives/mcp/mcp-tool-design">search-then-fetch</a> tool design. Because the listing carries frontmatter and the body is a separate resource read, the protocol expresses that gradient without inventing anything. Second, a host that can already render resources into a workspace needs no new loading path. Third, the per-file digest set makes a skill a <em>versioned bundle</em> rather than a stream, which is what lets a host detect that what it cached has moved underneath it.</p>
+    <p>The spec's staleness rule follows directly: a host <em>must not</em> use content it cannot verify against the current resource set, and recovers by calling <code class="inline">skills/get</code> or <code class="inline">skills/list</code> again and proceeding from the set it gets back. That is a sound cache-invalidation contract, and it is also the sentence most likely to be misread as a security guarantee. It is not one, for the reason in STEP 3.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The digest proves integrity. Nobody asked who wrote it.</h3>
+    <p>A <code class="inline">sha256</code> per file answers the question "did I receive what the server sent?" It is silent on "who authored this, and did anyone vouch for it?" Those are different properties &mdash; integrity and provenance &mdash; and content addressing only ever delivers the first. The digest is computed by the same party that serves the bytes, so an adversary who controls the server controls the digest too, and a tampered skill arrives perfectly self-consistent.</p>
+    <p>That distinction is not academic here, because it decides what a registry entry or a security review can promise you. Pinning a skill by digest gets you reproducibility: the same bytes next time, and a loud failure if they change. It does not get you authenticity. This is exactly the gap that <a class="xref" href="/concepts/pinning-and-verification">pinning versus verification</a> names in the general case, and the same gap the software supply chain spent years closing with signatures and attestations rather than hashes alone.</p>
+    <pre class="standalone"><span class="c-cm"># what the digest set answers, and what it does not</span>
+<span class="c-kw">assert</span> sha256(received) == entry.resources[path].sha256   <span class="c-cm"># integrity: yes</span>
+<span class="c-kw">assert</span> signed_by(entry, trusted_publisher_key)             <span class="c-cm"># provenance: no such field</span>
+
+<span class="c-cm"># so a digest pin is reproducibility, not authenticity:</span>
+<span class="c-cm">#   changed bytes      -> detected</span>
+<span class="c-cm">#   hostile server     -> undetected (it signs nothing, it just rehashes)</span>
+<span class="c-cm">#   first-fetch attack -> undetected (nothing to compare against yet)</span></pre>
+    <p>The third line is the one teams miss. Digest pinning protects the second fetch onwards; it says nothing about the fetch where you first learned the digest. If that fetch happened during an unreviewed install, the pin has faithfully frozen whatever you were given.</p>
+    <div class="callout warn"><p>Treat "verified against the resource set" in a host's logs as a cache-coherence claim, not a trust decision. A host that reports a skill as verified has told you its bytes are intact; it has not told you the skill is safe to execute, and no field in the listing could have told it so.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Unlisted skills: <code class="inline">skills/get</code> must answer for what <code class="inline">skills/list</code> omits.</h3>
+    <p>This is the structural finding, and it inverts how most people scan an MCP server. <code class="inline">skills/get</code> is required to resolve a skill by URI <em>including skills that do not appear in <code class="inline">skills/list</code></em>. Discovery and availability are deliberately decoupled, and for good reasons: a server may hold thousands of skills and list only the ones relevant to the current context, or expose a skill per tenant, or keep a deprecated skill resolvable so that saved references do not break.</p>
+    <p>The consequence for review is immediate. A scanner that walks <code class="inline">skills/list</code> and signs off on what it finds has enumerated the server's <em>recommendations</em>, not its contents. Anything that can put a <code class="inline">skill://</code> URI in front of the host &mdash; a tool result, a retrieved document, a prior turn, a second MCP server &mdash; can cause a fetch of a skill your inventory never contained. The approval surface is the URI space, and the URI space is not enumerable from the client side.</p>
+    <p>Set that beside <a class="xref" href="/deep-dives/mcp/mcp-tool-poisoning">tool poisoning</a> and the asymmetry is clear. A poisoned tool description at least has to appear in <code class="inline">tools/list</code> to be selected, which is why scanning that list is a meaningful control. The skills listing carries no equivalent guarantee, so the control has to move: gate on the fetch, not on the inventory.</p>
+    <ul>
+      <li><strong>Log every <code class="inline">skills/get</code>, with the URI and what triggered it.</strong> An unlisted fetch is not an anomaly &mdash; it is a supported operation &mdash; so the signal you want is "a skill loaded that no human ever approved," which only a fetch-time record produces.</li>
+      <li><strong>Allowlist URI prefixes, not skill names.</strong> Names are server-chosen labels on a mutable listing; the URI is what the fetch actually uses.</li>
+      <li><strong>Decide who may introduce a URI.</strong> If a skill URI can arrive inside untrusted content, you have given <a class="xref" href="/concepts/prompt-injection-101">prompt injection</a> a path to loading procedure rather than merely proposing it.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>A skill is procedure, not data &mdash; which puts it in a different trust class from a tool result.</h3>
+    <p>The habit this extension breaks is a good habit: treat everything a server returns as untrusted input, and never let it steer the agent. That works because a tool result is data &mdash; you can quarantine it, label it, summarise it, and the model is supposed to reason <em>about</em> it rather than obey it. A skill is the opposite by construction. Its entire function is to be adopted as instructions: do the task this way, use these scripts, prefer this tool.</p>
+    <p>So the usual defence &mdash; <a class="xref" href="/concepts/context-taint-tracking">taint-tracking</a> the untrusted parts of the context &mdash; degrades here, because the content is not a claim you can discount. It is a procedure you either load or do not. There is no partial adoption of a skill that still leaves it useful, which is why the decision has to happen before the fetch and cannot be repaired afterwards by a careful prompt.</p>
+    <p>The SEP's own guidance is consistent with this: the host applies its trust and consent policy before using a served skill. That is correctly placed &mdash; the protocol cannot know your policy &mdash; but note what it implies. The security property is entirely host-side, which means the extension's safety in your deployment is a property of your host's implementation, not of the spec. Check what your host actually does: whether it prompts on first fetch, whether it distinguishes listed from unlisted skills, whether it records the digest it loaded, and whether a skill's frontmatter can influence anything beyond skill selection. The frontmatter arrives verbatim, which is convenient for fidelity and means every field in it is attacker-controlled when the server is.</p>
+    <div class="callout"><p>The clean way to hold this: a tool call is a question you asked and can disbelieve; a skill is a procedure you adopted. Both arrive over the same connection from the same party, and only one of them is safe to receive from a source you have not vetted. This is the same boundary <a class="xref" href="/deep-dives/agent-security/vetting-a-third-party-skill">vetting a third-party skill</a> draws for local skills &mdash; the extension does not move it, it just makes crossing it a network call.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What to require before you turn it on.</h3>
+    <p>The extension is genuinely useful: it solves distribution for skills, which was the real obstacle to sharing them across an organisation, and it does so without a new primitive or a parallel registry. Adopt it &mdash; but adopt it with the two gaps closed locally, because the spec leaves both to you by design.</p>
+    <ul>
+      <li><strong>Separate the skill server from the untrusted-content servers.</strong> One connection that both serves procedure and returns third-party data is a <a class="xref" href="/concepts/confused-deputy">confused deputy</a> waiting to happen. Skills from a server you operate; data from servers you do not.</li>
+      <li><strong>Pin digests, and record where the first digest came from.</strong> The pin is worth having for reproducibility. Its value depends entirely on the provenance of the fetch that established it, so that fetch is the thing to review and record.</li>
+      <li><strong>Gate on fetch, with human approval for anything unlisted.</strong> This is the one control the inventory cannot give you, per STEP 4. A first-fetch prompt for an unlisted URI is cheap and catches the case that matters.</li>
+      <li><strong>Leave <code class="inline">directoryRead</code> off unless a skill needs it.</strong> It is client-gated for a reason; a server that has not declared it cannot be walked, and most skills are a file and a script.</li>
+      <li><strong>Review the frontmatter as code, not as metadata.</strong> It is author-controlled text that reaches your host verbatim and decides when a procedure loads. Apply the same scrutiny you would to a tool description, for the reasons in <a class="xref" href="/deep-dives/mcp/mcp-security-anti-patterns">MCP security anti-patterns</a>.</li>
+    </ul>
+    <div class="callout tip"><p>If you do one thing: instrument <code class="inline">skills/get</code> before you enable the extension, and alert on a fetch whose URI was not in the last <code class="inline">skills/list</code> you reviewed. Every other control here protects bytes you already decided to trust; this is the only one that tells you a procedure entered your agent without passing a human. Then go read your host's implementation notes &mdash; in this extension, the host is the security boundary, and the spec says so.</p></div>
+  </div>
+</section>
