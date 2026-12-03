@@ -1,0 +1,109 @@
+<p class="lede">Turn on structured outputs and you buy a guarantee about one code path. Every documented way off that path returns HTTP 200 — the refusal, the truncation, and the one that sets no special <code>stop_reason</code> at all. If your client branches on status codes and exceptions, it has been told nothing in all three cases, and in the third it will never be told anything.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Four exits from a grammar-constrained request, and what your client actually receives on each.</p>
+  <table>
+    <thead>
+      <tr><th>Exit</th><th>HTTP</th><th><code>stop_reason</code></th><th>Does the schema hold?</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Success</td><td>200</td><td><code>end_turn</code></td><td>Yes — this is the guarantee</td></tr>
+      <tr><td>Refusal</td><td>200</td><td><code>refusal</code></td><td>May not; the refusal takes precedence</td></tr>
+      <tr><td>Token limit</td><td>200</td><td><code>max_tokens</code></td><td>A valid prefix of an invalid document</td></tr>
+      <tr><td>Enum casing</td><td>200</td><td>Nothing special</td><td>No — the value is not in your enum</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/the-refusal-came-back-as-a-200/compare-exit-signals.svg" alt="Four-column comparison of the success, refusal, truncation and enum-casing exits across three rows: HTTP status, stop_reason, and whether the schema still holds. All four return 200." width="900" height="300" loading="lazy" />
+    <figcaption>Three of the four columns are failures. The HTTP row cannot tell them apart.</figcaption>
+  </figure>
+
+  <p>None of this is undocumented or surprising to the people who wrote it — Anthropic's structured-outputs page has a section called "Invalid outputs" that lays out the first three plainly. What is surprising is how the error handling most teams already have interacts with it, because the standard shape of that handling is a <code>try</code> around the call and a status check, and neither one fires.</p>
+</section>
+
+<section>
+  <h2>Exit one: the refusal</h2>
+  <p>A refusal arrives as <code>stop_reason: "refusal"</code>, with a <strong>200 status code</strong>, <strong>billed for the tokens generated</strong>, and with output that — in the documentation's own words — might not match your schema, because the refusal message takes precedence over the schema constraints.</p>
+  <p>Read that as three separate problems. The 200 means your transport layer saw success. The billing means a refusal loop is a cost event, not just a quality one, and it will not show up in your error rate to explain the spend. And the schema exemption means that the one thing you stopped validating — because the platform promised to validate it — is exactly what is no longer valid.</p>
+  <p>This is a reasonable design once you see what it is protecting. A model that could be forced into a schema regardless of content would be a model whose safety behaviour you could delete with a JSON Schema. The platform's answer is that the refusal wins, and the cost of that answer is a branch in your code. But it is a branch almost nobody writes on the first pass, because the happy path and the refusal path differ by a field you have to look for rather than an exception you can catch.</p>
+  <h3>The trigger that will catch people out</h3>
+  <p>There is a specific way to cause refusals by accident, and it looks like good schema design. Asking a property for the model's thinking or step-by-step reasoning can produce a <code>reasoning_extraction</code> refusal; the documented guidance is to ask for a short explanation or the supporting evidence instead, and to keep reasoning in thinking blocks.</p>
+  <p>So the instinct to add a <code>rationale</code> or <code>chain_of_thought</code> field to your output schema — in order to get explainability, or to give a judge model something to grade — is the instinct that converts a working extractor into one that intermittently refuses. The fix is a wording change, which is a strange sentence to write about a type definition, and a good illustration of how much of a schema is read as prose.</p>
+</section>
+
+<section>
+  <h2>Exit two: the truncation that validates right up until it doesn't</h2>
+  <p>If the response hits <code>max_tokens</code>, you get <code>stop_reason: "max_tokens"</code> and output that may be incomplete and not match the schema. The documented remedy is to retry with a higher limit.</p>
+  <p>What makes this one nastier than it sounds is the interaction with streaming and with partial parsing. A grammar-constrained generation that stops early is not garbage — it is a well-formed <em>prefix</em>. Every token emitted before the cut was schema-legal, so a tolerant parser, a lenient JSON repair step, or a streaming consumer that renders fields as they arrive will all succeed on a document that is missing its tail. You get the first three of five required fields, each perfectly typed, and the absence reads as "the model chose not to fill these" rather than "the response was cut off".</p>
+  <p>The practical consequence is that a strict-mode pipeline needs its truncation check <em>before</em> its parse, not after. Checking <code>stop_reason</code> first costs one comparison and removes an entire class of silently-partial records.</p>
+</section>
+
+<section>
+  <h2>Exit three: no signal at all</h2>
+  <figure>
+    <img src="/blogs/the-refusal-came-back-as-a-200/arch-one-path-four-exits.svg" alt="A single grammar-constrained generation fanning out to four exits, every one returning HTTP 200: the success path, a refusal, a max_tokens truncation yielding a valid prefix, and an enum-casing divergence with no special stop reason." width="900" height="320" loading="lazy" />
+    <figcaption>The fourth exit is the one with nothing to branch on.</figcaption>
+  </figure>
+  <p>The sharpest item in the list has no error, no special stop reason, and nothing anywhere in the response to distinguish it from success. <strong>Structured outputs do not guarantee the capitalization of string <code>enum</code> and <code>const</code> values.</strong> The documentation's own example is worth quoting in full, because it is more specific than a caveat usually is: given the enum <code>["Conversation Topic 1", "Conversation Topic 2", "Conversation topic 3"]</code>, the output might contain <code>"Conversation Topic 3"</code> — capital T — even though that exact value is not in the enum. The response completes normally, with no error and no special <code>stop_reason</code>. This applies to both JSON outputs and strict tool use.</p>
+  <p>Think about where that lands in a real system. An enum is the one construct that reliably compiles into the grammar — it is the recommended way to express a bounded range, since numeric constraints are not supported at all. So the enum is simultaneously the most trustworthy thing in your schema and the one whose exact bytes are not guaranteed. Downstream, enum values are what you switch on, use as dictionary keys, write to a database column with a check constraint, or compare for equality in a test. A capital letter in any of those is a <code>KeyError</code>, a constraint violation, or a silently-dropped branch.</p>
+  <p>The documented mitigations are both cheap and both easy to forget: compare enum values case-insensitively, and never mint two enum values that differ only in capitalization. The second one matters more than it looks — case-insensitive comparison is only safe if your enum does not contain two members that collapse to the same string, and the example above is itself one keystroke away from being such a set.</p>
+</section>
+
+<section>
+  <h2>The exits that happen before you start</h2>
+  <p>Two combinations fail up front rather than mid-flight, which is the merciful kind. Structured outputs are <strong>incompatible with citations</strong> — the API returns a 400 if citations are enabled alongside <code>output_config.format</code> — and <strong>incompatible with message prefilling</strong>. Both are worth knowing before you design a pipeline that assumed "constrain the output" composes freely with "cite the sources".</p>
+  <p>One scoping detail is genuinely reassuring and often misread as a limitation. Grammars apply only to the model's direct output — not to tool-use calls, not to tool results, and not to thinking blocks. Grammar state resets between sections, which is what lets a model reason freely and still land in your shape. That is the right design: it means turning on structured outputs does not constrain the reasoning that produces the answer, only the answer. <a href="/concepts/constrained-decoding">Constrained Decoding</a> argues this is the line you always want — constrain the shape, never the thinking.</p>
+  <p>And on the cost side, two facts pull in opposite directions. Structured outputs work with batch processing at the 50 percent discount, and token counting works without triggering compilation. But the schema itself is compiled and cached for up to 24 hours from last use, in storage held separately from message content — which is why the feature is zero-data-retention-qualified for prompts and responses while the schema is explicitly excluded from the PHI protections those get. Keep protected health information out of property names, <code>enum</code> values, <code>const</code> values and <code>pattern</code> regexes.</p>
+</section>
+
+<section>
+  <h2>What to actually check</h2>
+  <p>The whole post collapses into a short list, in this order, before any parsing:</p>
+  <ul>
+    <li><strong>Check <code>stop_reason</code> before you parse.</strong> <code>refusal</code> and <code>max_tokens</code> are both 200s and both mean the document in your hand may not conform. A parse-first pipeline turns each of them into a different, more confusing bug.</li>
+    <li><strong>Count refusals as a first-class metric, with their token spend attached.</strong> They are billed and they are invisible in an error rate. <a href="/operations/evaluation-and-observability/refusal-monitoring-in-production">Refusal Monitoring in Production</a> covers the measurement side.</li>
+    <li><strong>Normalise enum comparisons to case-insensitive, and audit your enums for case-only collisions.</strong> This is the only exit with no signal, so it has to be handled by construction rather than detection.</li>
+    <li><strong>Do not ask a schema property for step-by-step reasoning.</strong> Ask for a short explanation or the evidence; leave the reasoning in thinking blocks.</li>
+    <li><strong>Keep the validator you were about to delete.</strong> Not because the grammar is unreliable, but because its guarantee is scoped to one of four exits, and the other three are indistinguishable from it at the transport layer.</li>
+  </ul>
+  <p>That last point is the one worth internalising. Schema enforcement genuinely deletes the broken-JSON failure, and it is a real advance. What it does not do is reduce the number of places you have to look — it relocates them, from a parse error you could not miss to a field you have to go and read.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Does a refusal return an error status?</h3>
+  <p>No. A refusal returns HTTP 200 with <code>stop_reason: "refusal"</code>, you are billed for the tokens generated, and the output might not match your schema because the refusal message takes precedence over the schema constraints.</p>
+  <h3>Why did adding a reasoning field to my schema cause refusals?</h3>
+  <p>A property that asks for the model's thinking or step-by-step reasoning can trigger a <code>reasoning_extraction</code> refusal. Ask for a short explanation or the supporting evidence instead, and keep reasoning in thinking blocks.</p>
+  <h3>Can a structured output violate my enum?</h3>
+  <p>Yes, in one specific way: capitalization is not guaranteed for string <code>enum</code> and <code>const</code> values. The documented example shows a three-value enum returning a value that differs only in a capital letter, completing normally with no error and no special stop reason. Compare case-insensitively and avoid enum values that differ only in case.</p>
+  <h3>What happens if the response hits max_tokens under strict mode?</h3>
+  <p>You get <code>stop_reason: "max_tokens"</code> and a response that may be incomplete and not match the schema — in practice a schema-legal prefix of an incomplete document, which tolerant parsers will happily accept. Retry with a higher <code>max_tokens</code>, and check <code>stop_reason</code> before parsing.</p>
+  <h3>Do structured outputs constrain the model's reasoning too?</h3>
+  <p>No. Grammars apply only to the model's direct output, not to tool-use calls, tool results or thinking blocks, and grammar state resets between sections so the model can think freely and still produce the required shape.</p>
+  <h3>Can I combine structured outputs with citations?</h3>
+  <p>No. The API returns a 400 if citations are enabled with <code>output_config.format</code>, and message prefilling is incompatible as well. Batch processing and token counting both work.</p>
+  <h3>Is it safe to put identifiers in enum values or property names?</h3>
+  <p>Not if they are regulated data. Compiled schemas are cached for up to 24 hours from last use, separately from message content, and do not receive the PHI protections that prompts and responses do. Keep protected health information out of property names, <code>enum</code> values, <code>const</code> values and <code>pattern</code> regexes.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/concepts/structured-outputs">Structured Outputs</a> — the feature, and the failure modes that live outside the schema.</li>
+    <li><a href="/deep-dives/tool-capability-design/tool-schemas-and-contracts">Schemas, Contracts &amp; Defaults</a> — which keywords compile, which are rejected, and which get demoted to prose.</li>
+    <li><a href="/concepts/constrained-decoding">Constrained Decoding</a> — why you constrain the shape of the answer and never the thinking that produces it.</li>
+    <li><a href="/operations/evaluation-and-observability/refusal-monitoring-in-production">Refusal Monitoring in Production</a> — making a billed, 200-status outcome visible.</li>
+    <li><a href="/blogs/forcing-the-tool-call-returns-400">Forcing the tool call now returns a 400</a> — the other guarantee that changed shape this year.</li>
+    <li><a href="/operations/agentops/changing-a-tool-schema">Changing a Tool Schema</a> — what a schema edit costs once a grammar is involved.</li>
+  </ul>
+  <h3>Primary sources:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/build-with-claude/structured-outputs">Structured outputs</a> — the "Invalid outputs" section, the enum-casing example, the complexity limits and the compatibility list.</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use">Strict tool use</a> — the two guarantees strict mode makes, and the schema-caching and PHI notes.</li>
+    <li><a href="https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback">Refusals and fallback</a> — the guidance on keeping reasoning in thinking blocks.</li>
+  </ul>
+</section>
