@@ -1,60 +1,86 @@
 <section class="phase">
   <div class="phase-num">K3</div>
   <div class="week">Deep Dive · Tool &amp; Capability Design</div>
-  <h2>The schema is the contract, and a good schema makes the wrong call impossible to express.</h2>
-  <p class="goal">A model fills your tool's arguments by pattern-matching against the schema in its context, so the schema is not validation paperwork — it is the instruction set. Every field you make optional is a decision you delegated to a stochastic caller; every loose <code class="inline">string</code> is a place it can put anything; every absent default is a question it must answer and may answer wrong. This essay is about designing schemas so the space of expressible calls is almost exactly the space of correct calls — making misuse structurally impossible rather than catching it after.</p>
+  <h2>Every line in a tool schema is compiled, rejected, or quietly demoted — and only one of those is enforcement.</h2>
+  <p class="goal">Write <code class="inline">minimum: 100</code> on a strict tool and one of three things happens: the API refuses the whole request, the SDK silently deletes the constraint and pastes it into the field description, or nothing at all checks it and you never find out. Those are not three bugs — they are the three buckets every keyword you write falls into, and the difference between the first and the third is the difference between a guarantee and a comment. The design skill that matters in late 2026 is sorting your own schema into those buckets before you ship it, because a constraint in the wrong bucket reads exactly like one in the right bucket.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>The schema teaches the model before any validator runs.</h3>
+    <h3>The schema has two readers, and only one of them can be compelled.</h3>
 
-    <p>By the time a validator rejects a bad call, the damage to the loop is done: a wasted round-trip, a confused model, often a retry that fails the same way. The schema is your <em>first</em> and cheapest intervention because the model reads it and conforms to it <em>before</em> emitting the call. A field named <code class="inline">iso_date</code> typed as a string with a format hint and a one-line description produces correct dates far more reliably than a field named <code class="inline">date</code> validated by a regex the model never sees. Move correctness upstream into the shape; the validator is the backstop, not the teacher.</p>
+    <p>A tool schema is consumed twice. The model reads the whole thing as prose — field names, types, descriptions, examples — and conforms to it probabilistically, before any validator runs. That is still the cheapest intervention you have: a field named <code class="inline">iso_date</code> with a one-line description beats a field named <code class="inline">date</code> policed by a regex the model never sees. But a second reader arrived, and it is not probabilistic. When you set <code class="inline">strict: true</code>, the platform compiles your schema into a grammar and masks the model's token sampling so that schema-invalid output cannot be emitted — <a class="xref" href="/concepts/constrained-decoding">constrained decoding</a>, applied to tool arguments.</p>
+
+    <p>The grammar reader is far more literal and far less forgiving than the prose reader. It understands a deliberately small dialect of JSON Schema and has no opinion whatsoever about your field names or your descriptions. Anthropic's strict tool use documents exactly two guarantees: the tool <code class="inline">input</code> follows your <code class="inline">input_schema</code>, and the tool <code class="inline">name</code> is always a real one. Everything else you believed your schema enforced is being enforced, if at all, by the first reader — the one that is usually right.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>Make illegal states unrepresentable, not merely rejected.</h3>
+    <h3>Three buckets: compiled, rejected, demoted.</h3>
 
-    <p>The strongest schema design borrows from type-driven design: if a combination of arguments is invalid, the schema should make it impossible to <em>write</em>, not merely invalid to submit. Prefer an <code class="inline">enum</code> over a free string when the values are known. Use a discriminated union (<code class="inline">{type: "email", address}</code> vs <code class="inline">{type: "sms", phone}</code>) instead of a flat object with mutually-exclusive optional fields where the model can fill both or neither. Constrain numbers with min/max. Every constraint you encode is a class of model error that can no longer happen, deleted instead of detected.</p>
+    <p>Sort every keyword you write into one of three fates. <strong>Compiled</strong> means the grammar makes violation impossible. On Anthropic as of December 2026 that is: the basic types; <code class="inline">enum</code> and <code class="inline">const</code> (strings, numbers, booleans and nulls only); <code class="inline">anyOf</code> and <code class="inline">allOf</code> within limits; <code class="inline">$ref</code>, <code class="inline">$defs</code> and <code class="inline">definitions</code>; <code class="inline">default</code>; <code class="inline">required</code> and <code class="inline">additionalProperties</code> (which must be <code class="inline">false</code>); ten string <code class="inline">format</code>s including <code class="inline">date</code>, <code class="inline">uri</code> and <code class="inline">uuid</code>; a usable subset of <code class="inline">pattern</code>; and array <code class="inline">minItems</code> — but only for the values 0 and 1.</p>
 
-<pre class="standalone"><span class="c-cm"># Weak: every field optional, enum as free string, no bounds</span>
-<span class="c-fn">notify</span>(channel: <span class="c-st">str</span> = <span class="c-st">None</span>, email: <span class="c-st">str</span> = <span class="c-st">None</span>,
-       phone: <span class="c-st">str</span> = <span class="c-st">None</span>, retries: <span class="c-st">int</span> = <span class="c-st">None</span>)
+    <p><strong>Rejected</strong> means the request fails loudly, which is the second-best outcome and genuinely fine. Numeric constraints (<code class="inline">minimum</code>, <code class="inline">maximum</code>, <code class="inline">multipleOf</code>), string-length constraints (<code class="inline">minLength</code>, <code class="inline">maxLength</code>), <code class="inline">oneOf</code>, <code class="inline">not</code>, recursive schemas and external <code class="inline">$ref</code> all return a 400 with details. You find out at the first request, in development, and you fix it.</p>
 
-<span class="c-cm"># Strong: union makes "email with no address" inexpressible</span>
-<span class="c-fn">notify</span>(target: <span class="c-st">EmailTarget | SmsTarget</span>,   <span class="c-cm"># exactly one, fields required</span>
-       retries: <span class="c-st">int</span> = <span class="c-st">2</span>)               <span class="c-cm"># sane default, 0..5 bounded</span></pre>
+    <p><strong>Demoted</strong> is the dangerous one, and you opt into it by doing the convenient thing. The SDK helpers do not pass your unsupported constraint through to be rejected; they rewrite the schema. The constraint is stripped from the wire format and appended to the field's description instead — <code class="inline">minimum: 100</code> is sent as a plain integer, and the description gains the text <code class="inline">{minimum: 100}</code>. Some helpers then re-check the response against the removed constraint on the way back; the TypeScript <code class="inline">jsonSchemaOutputFormat()</code> helper does not validate responses at all, so a violated <code class="inline">minimum</code> passes through without a word. Your schema file still says 100. Nothing in the system agrees that it means anything.</p>
+
+<pre class="standalone"><span class="c-cm"># Bucket 1 — compiled. The grammar cannot emit anything else.</span>
+{<span class="c-st">"status"</span>: {<span class="c-st">"enum"</span>: [<span class="c-st">"open"</span>, <span class="c-st">"closed"</span>]}}
+
+<span class="c-cm"># Bucket 2 — rejected. 400 at the first request, in dev. Fine.</span>
+{<span class="c-st">"amount"</span>: {<span class="c-st">"type"</span>: <span class="c-st">"integer"</span>, <span class="c-st">"minimum"</span>: <span class="c-st">100</span>}}
+
+<span class="c-cm"># Bucket 3 — demoted by the SDK. Ships. Enforces nothing.</span>
+{<span class="c-st">"amount"</span>: {<span class="c-st">"type"</span>: <span class="c-st">"integer"</span>,
+             <span class="c-st">"description"</span>: <span class="c-st">"cents {minimum: 100}"</span>}}</pre>
+
+    <div class="callout tip"><p>The audit is mechanical: delete every keyword the compiler drops and re-read what is left. That remainder is your contract. Everything you deleted is documentation — which is a perfectly good thing to be, as long as nothing in your threat model was relying on it.</p></div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>Required vs optional is a risk decision, not a convenience one.</h3>
+    <h3>"Make illegal states unrepresentable" is rationed now, not free.</h3>
 
-    <p>The instinct is to make fields optional "to be flexible." But optional means <em>the model decides</em>, and the model decides under ambiguity, fast, sometimes wrong. A field is only legitimately optional if there is a default that is correct in the overwhelming majority of cases <em>and</em> a wrong omission is cheap. Anything safety-relevant — the account being charged, the destination of a write, a confirmation flag — should be required and explicit, so the model is forced to state intent rather than fall into a default it never reasoned about.</p>
+    <p>The type-driven advice still holds: prefer an <code class="inline">enum</code> to a free string, and a discriminated union (<code class="inline">{type: "email", address}</code> versus <code class="inline">{type: "sms", phone}</code>) to a flat object with mutually exclusive optional fields the model can fill both of or neither. What changed is that expressiveness now has a published price. Anthropic caps a single request at <strong>20 strict tools, 24 optional parameters, and 16 union-typed parameters</strong> — and those are combined totals across every strict schema in the request, not per tool. The documentation makes the trap explicit: four strict tools with six optional parameters each reaches the 24-parameter ceiling, though no individual tool looks remotely complex. Union types are singled out as the expensive ones, because they create exponential compilation cost.</p>
 
-    <div class="callout warn"><p>An optional field with no default on a side-effecting tool is the worst of both worlds: the model often omits it, and the tool then either guesses or fails. If it matters, require it; if it doesn't, give it a real default. "Optional, no default" is a latent bug.</p></div>
+    <p>Past those explicit caps sit internal limits on compiled grammar size, which return a 400 reading <em>"Schema is too complex for compilation"</em>, plus a hard <strong>180-second compilation timeout</strong> as a final stop-gap. So a schema can satisfy every published limit and still be too big — a failure mode that arrives when you add the twelfth tool, not when you write the clever union.</p>
+
+    <p>The worked example is sitting in Anthropic's own documentation, and it is the whole lesson in one field. To express "between one and ten passengers" in a strict tool, the docs write <code class="inline">{"type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}</code> — not <code class="inline">minimum: 1, maximum: 10</code>. The enum <em>is</em> the bound, spelled in the only dialect the grammar speaks. A bound written the obvious way is rejected; the same bound written as an enumeration is compiled and unbreakable.</p>
+
+    <div class="callout warn"><p>That translation only works while the range is small and discrete. There is no enum for "a positive integer" or "a string under 280 characters" — those bounds cannot be compiled by anyone, and they belong in your validator, permanently. Do not let the ergonomics of strict mode persuade you that the backstop is now optional.</p></div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 4</div>
-    <h3>Defaults are decisions you are making on the model's behalf — make the safe one.</h3>
+    <h3>Required vs optional is a risk decision that is now also a budget line.</h3>
 
-    <p>Every default is a choice that fires when the model says nothing, so it must be the choice you would want when the agent didn't think about it. Defaults bias toward the reversible, the bounded, the dry-run. A deletion tool should default to a soft delete or require an explicit hard flag; a query should default to a small page, not the whole table; anything destructive should default to <code class="inline">dry_run=true</code> so the unconsidered call is the safe one. The principle: the path of least specification should be the path of least harm.</p>
+    <p>The instinct to make fields optional "to be flexible" was always a delegation: optional means the model decides, and it decides fast, under ambiguity, sometimes wrong. Anything safety-relevant — the account being charged, the destination of a write, a confirmation flag — should be required and explicit so the model has to state intent rather than inherit a default it never considered. An optional field with no default on a side-effecting tool remains the worst of both worlds: the model often omits it and the tool then guesses or fails.</p>
+
+    <p>Strict mode adds a second, independent reason to reach the same verdict. Each optional parameter roughly doubles a portion of the grammar's state space, which is why Anthropic's own guidance for shrinking a too-complex schema is to make parameters required and have the model supply the default explicitly. The convenience knob and the safety knob now turn the same way, which is a rare gift.</p>
+
+    <p>There is one consequence almost nobody plans for. Under structured outputs, property order in the response is not your schema's order: <strong>required properties are emitted first, then optional ones</strong>, each group in schema order. If anything downstream — a diff, a signature, a golden-file test — depends on key order, mark every property required or teach your parser the reordering. This is the kind of detail that produces a test failure three weeks after a schema edit that looked cosmetic.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 5</div>
-    <h3>Descriptions and examples are part of the schema, because the model reads them.</h3>
+    <h3>Descriptions and examples are where a demoted constraint has to go and live.</h3>
 
-    <p>A <a class="xref" href="/deep-dives/tool-capability-design/json-schema-subsets-per-vendor">JSON Schema</a> is not just types — every field can carry a description, and the model uses it. The highest-leverage tool edits are usually one-line field descriptions that disambiguate ("amount in cents, not dollars"; "UTC, ISO-8601"; "must be an ID returned by <code class="inline">search</code>, not a name"). A 2025 ecosystem study found 97% of MCP tool descriptions had at least one quality issue and 56% had unclear purpose statements — meaning the cheapest available win for most agents today is writing schema descriptions as if they were the prompt, because they are.</p>
+    <p>Because the prose reader is the only one that sees them, descriptions carry every constraint the grammar refused. The highest-leverage tool edits are still one-line field descriptions that disambiguate — "amount in cents, not dollars"; "UTC, ISO-8601"; "must be an ID returned by <code class="inline">search</code>, not a name" — and a 2025 ecosystem study found 97% of MCP tool descriptions had at least one quality issue, with 56% carrying unclear purpose statements. Write the description as if it were the prompt, because for this reader it is.</p>
 
-    <div class="callout tip"><p>Put a worked example in the field description for any argument with a non-obvious format. "e.g. <code class="inline">order_8f3a</code>" in the description prevents more malformed calls than any validator catches, and costs one line.</p></div>
+    <p>Examples are now a structured field rather than something you smuggle into prose, and they come with their own arithmetic and their own hole. Each example costs roughly 100 input tokens for a few flat values and about 200 for one with nested objects, on <em>every</em> request that carries the tool. And while the API usually rejects an example that violates its own schema, the documentation records one case where it does not: when the schema contains a <code class="inline">pattern</code>, the check is skipped and the model is shown the invalid example anyway. A <code class="inline">pattern</code> therefore compiles your constraint and disables the validation of your teaching material in the same stroke. <a class="xref" href="/deep-dives/tool-capability-design/examples-in-the-tool-definition">Examples in the tool definition</a> works through what they can teach that no type can.</p>
+
+    <div class="callout tip"><p>Put every demoted bound in two places and only two: the field description, where the model will read it, and your own validator, where it is actually enforced. Writing it in the schema and nowhere else is how a bound becomes decoration.</p></div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 6</div>
-    <h3>When a tight schema is the wrong tool.</h3>
+    <h3>What the grammar cannot promise, and where the check that can has to live.</h3>
 
-    <p>Over-constraining has a real cost: a schema so rigid it can't express a legitimate edge case forces the model into contortions or makes the capability unreachable, and a deep nested union can be harder for the model to fill correctly than a flatter shape with good descriptions. <strong>Constrain to delete error classes, not to show off the type system — if a tighter schema makes the common call harder to express, you have optimized the wrong thing.</strong></p>
+    <p>Schema conformance is not the same claim as "the response matches your schema", and the gaps are documented. A refusal arrives as <code class="inline">stop_reason: "refusal"</code> with a <strong>200 status code</strong>, billed for the tokens generated, and its output need not match your schema at all — so the happy path and the refusal path differ by a field you have to check rather than an exception you can catch. Asking a property for the model's step-by-step reasoning can itself trigger a <code class="inline">reasoning_extraction</code> refusal, which makes "add a <code class="inline">rationale</code> field" a riskier edit than it looks. A <code class="inline">max_tokens</code> cut-off yields a valid prefix of an invalid document. And grammars apply only to the model's direct output — not to tool results, and not to thinking, where grammar state resets between sections so the model can reason freely and still land in your shape.</p>
+
+    <p>The sharpest one has no error at all. <strong>Enum capitalization is not guaranteed.</strong> The documentation's own example gives an enum of <code class="inline">["Conversation Topic 1", "Conversation Topic 2", "Conversation topic 3"]</code> and notes the model may return <code class="inline">"Conversation Topic 3"</code> — capital T, a value in no enum entry — completing normally, with no error and no special stop reason. This applies to structured outputs and strict tool use alike. Compare enum values case-insensitively, and never mint two enum values that differ only in case.</p>
+
+    <p>One last thing the schema is, that nothing in its syntax tells you: a separate retention class. Compiled grammars are cached for up to 24 hours from last use, in storage held apart from message content, which is why strict tool use is zero-data-retention-qualified for prompts and responses while the schema itself is explicitly excluded from the PHI protections those get. The guidance is blunt — keep protected health information out of property names, <code class="inline">enum</code> values, <code class="inline">const</code> values and <code class="inline">pattern</code> regexes. A schema that enumerates your patient cohort to make the grammar tighter has moved regulated data into a cache with different rules, and it did it in the name of type safety.</p>
+
+    <div class="callout tip"><p>Ship the schema as the instruction set and the enforcement boundary it can actually be: compile the discrete constraints, let the rest be rejected loudly in development, and keep one validator that re-checks everything the grammar dropped plus the four things it never promised — refusals, truncation, enum casing, and values that are well-typed and still wrong. <strong>Constrain to delete error classes, not to show off the type system — if a tighter schema makes the common call harder to express, or spends a budget you needed for the tool next to it, you have optimized the wrong thing.</strong></p></div>
   </div>
 </section>

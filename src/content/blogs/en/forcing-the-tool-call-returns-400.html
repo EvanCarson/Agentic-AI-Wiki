@@ -1,0 +1,114 @@
+<p class="lede">If your agent relies on <code>tool_choice: {"type": "any"}</code> to guarantee that a tool gets called, that guarantee no longer exists on Claude's newest models — it returns a 400. The documented replacement is not a smaller version of the same promise. It is a different promise: <code>auto</code> plus <code>strict: true</code> assures you the arguments will match your schema, and says nothing whatsoever about whether a call happens at all.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Four modes, two of which stopped working on the models you most want to use.</p>
+  <table>
+    <thead>
+      <tr><th>Mode</th><th>What it promised</th><th>On the newest models</th><th>Use instead</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>auto</code></td><td>The model may call a tool or answer directly. Default when <code>tools</code> are present.</td><td>Supported</td><td>—</td></tr>
+      <tr><td><code>any</code></td><td>The model must call one of your tools, but you do not say which.</td><td>400 error</td><td><code>auto</code> + <code>strict: true</code></td></tr>
+      <tr><td><code>tool</code></td><td>The model must call the one tool you name.</td><td>400 error</td><td><code>auto</code> + prompt instruction</td></tr>
+      <tr><td><code>none</code></td><td>The model may not call tools. Default when no <code>tools</code> are present.</td><td>Supported</td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/forcing-the-tool-call-returns-400/compare-tool-choice-modes.svg" alt="Four-column comparison of the auto, any, tool and none tool_choice modes across three rows: whether the model may decline to call, whether thinking is preserved, and whether the mode works on the newest models." width="900" height="300" loading="lazy" />
+    <figcaption>The row that matters is the middle one — forcing a call and letting the model think were never compatible.</figcaption>
+  </figure>
+
+  <p>The affected models, named in the documentation, are Claude Fable 5.2, Mythos 5.2, Opus 5.5, Sonnet 5.5, Fable 5.1 and Mythos 5.1. On those, <code>any</code> and <code>tool</code> return a 400; <code>auto</code> and <code>none</code> continue to work. Older models in the 4.x and 5.0 generations still accept forced tool use, which is exactly the shape of problem that bites during a model upgrade rather than during development.</p>
+</section>
+
+<section>
+  <h2>What was actually being promised</h2>
+  <p>It is worth separating two guarantees that got bundled together in most people's heads, because the bundle is what is coming apart.</p>
+  <p>The first is <em>occurrence</em>: a tool call will happen on this turn. That is what <code>tool_choice</code> bought. It is a scheduling guarantee, enforced by the decoder being started in a state where the only legal continuation is a tool-use block.</p>
+  <p>The second is <em>validity</em>: if a tool call happens, its arguments conform to your schema. That is what <code>strict: true</code> buys, by compiling your schema into a grammar and masking the sampler. It is a correctness guarantee and it is completely silent on whether anything gets called.</p>
+  <p>Teams reached for forcing because they wanted validity and forcing was the lever that happened to be nearby. If your handler crashed on a missing field, forcing the call did not help with that at all — but it did make the shape of the turn predictable enough that you could paper over the rest. The withdrawal is, read charitably, a correction: the platform now sells validity directly and has stopped selling the thing that was being misused as a proxy for it.</p>
+</section>
+
+<section>
+  <h2>The two things forcing quietly cost you</h2>
+  <h3>It skips thinking entirely</h3>
+  <p>This is the sharpest detail in the documentation and the best clue as to why the feature is going. On every model that still accepts forced tool use, forcing a tool <em>skips thinking</em>: the response begins with the <code>tool_use</code> block and contains no <code>thinking</code> block at all. Separately, with manual extended thinking enabled, <code>any</code> and <code>tool</code> are not supported and error out.</p>
+  <p>So forcing was never free. It bought occurrence by spending deliberation — and it spent it silently, which is the worst way to spend anything. An agent forced to act on every turn is an agent that cannot decide not to act, and the cases where it should decline are precisely the cases where you would most want it to have thought first. As models moved to thinking by default, a flag whose semantics are "begin with an action, do not reason" became a flag at war with the model's own shape.</p>
+  <h3>It suppresses the preamble, whatever you ask for</h3>
+  <p>When <code>tool_choice</code> is <code>any</code> or <code>tool</code>, the response starts with a tool call, so there is no natural-language text before it — and the documentation is explicit that this holds <em>even if you ask for one</em>. Any product surface that renders "here's what I'm about to do" above the tool call was getting an empty string on forced turns and probably attributed it to the model being terse.</p>
+  <p>The documented way to get both is to use <code>auto</code> and put the instruction in a user message: <em>What's the weather in London? Use the get_weather tool in your response.</em> Prompting still influences which tool <code>auto</code> picks. You trade a hard guarantee for a strong tendency, and you get the preamble and the thinking back.</p>
+</section>
+
+<section>
+  <h2>The replacement is a different guarantee, wired differently</h2>
+  <figure>
+    <img src="/blogs/forcing-the-tool-call-returns-400/arch-replacement-path.svg" alt="Two lanes: the withdrawn path where tool_choice any is rejected with a 400 before the model runs, and the replacement path where tool_choice auto plus strict true lets the model think, choose a tool, and emit arguments the grammar guarantees match the schema." width="900" height="340" loading="lazy" />
+    <figcaption>The replacement moves the guarantee from the start of the turn to the contents of the call.</figcaption>
+  </figure>
+  <p>Anthropic's documentation points at <code>auto</code> with <a href="/deep-dives/tool-capability-design/tool-schemas-and-contracts">strict tool use</a> as the substitute, and on models that <em>do</em> still support forcing it recommends combining <code>any</code> with <code>strict: true</code> to get both at once. Strict mode guarantees two things and only two: the tool <code>input</code> follows your <code>input_schema</code>, and the tool <code>name</code> is always a real one. That second one quietly deletes a failure mode people forget to handle — a hallucinated tool name — which forcing never addressed.</p>
+  <p>What strict mode will not do is make a call appear. If your pipeline's next stage requires a tool result, you still need the branch where there isn't one. The honest migration is therefore not a config change but the addition of an else-branch you may never have written, and the awkward part is that it was always needed: a forced call could still arrive with the wrong tool selected, or with arguments that were well-typed and wrong.</p>
+  <p>It also costs something on the budget side. Strict mode compiles your schema, and the limits are combined per request rather than per tool — 20 strict tools, 24 optional parameters and 16 union-typed parameters across every strict schema in the request, with a 180-second compilation ceiling behind that. Switching twelve tools to <code>strict: true</code> to recover a guarantee you used to get from a one-line flag is a real change in your schema budget, not a free swap.</p>
+</section>
+
+<section>
+  <h2>What breaks in your code</h2>
+  <h3>The 400 arrives at upgrade time, not at deploy time</h3>
+  <p>Because older models still accept forcing, the code path is fine until someone bumps a model string. That makes this a model-migration hazard rather than an API-migration one, and it will surface as a hard failure on the first request after the bump — which, as hazards go, is the good kind. Grep for <code>tool_choice</code> before the upgrade rather than after.</p>
+  <h3>Changing tool_choice invalidates cached message blocks</h3>
+  <p>Under prompt caching, a change to <code>tool_choice</code> invalidates cached message blocks: tool definitions and system prompts stay cached, but message content has to be reprocessed. So a migration that flips the parameter is not cost-neutral on its first request per conversation, and an A/B test that varies <code>tool_choice</code> per request is quietly paying a cache miss on every switch. If you are measuring the migration's latency impact, that effect is in your numbers and it is not the model's doing.</p>
+  <h3>Two assumptions worth auditing while you are in there</h3>
+  <p>First, any code that treats "no tool call in the response" as impossible. Second, any code that treats the absence of preamble text as a signal about the model's confidence or verbosity — on forced turns it was a structural consequence of the flag, and after migration that text will reappear.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>You want</th><th>Reach for</th><th>And accept</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Arguments that cannot violate the schema</td><td><code>auto</code> + <code>strict: true</code></td><td>Handling the turn where no call happens; the per-request schema budget</td></tr>
+      <tr><td>A specific tool used on this turn</td><td><code>auto</code> + an instruction in a user message</td><td>A strong tendency rather than a guarantee</td></tr>
+      <tr><td>A fixed JSON shape back, not an action</td><td>Structured outputs (<code>output_config.format</code>)</td><td>It is not a tool call; incompatible with citations and prefilling</td></tr>
+      <tr><td>No tool use at all on this turn</td><td><code>none</code></td><td>Nothing — this one is unchanged</td></tr>
+    </tbody>
+  </table>
+  <p>The one case with no clean answer is a deterministic pipeline whose stage N+1 genuinely cannot proceed without a tool result. There, the right move is usually to stop asking the model for the call and make the call yourself, using the model only to produce the arguments via structured outputs. If a step must happen, a loop is the wrong place to put that requirement — which is the same conclusion <a href="/concepts/agents-vs-chatbots-workflows">Agents vs Chatbots vs Workflows</a> reaches from the other direction.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Which models return a 400 for forced tool use?</h3>
+  <p>Claude Fable 5.2, Mythos 5.2, Opus 5.5, Sonnet 5.5, Fable 5.1 and Mythos 5.1, per Anthropic's tool-use documentation. On those models <code>tool_choice</code> values <code>any</code> and <code>tool</code> error; <code>auto</code> and <code>none</code> are supported.</p>
+  <h3>Does strict tool use guarantee that a tool is called?</h3>
+  <p>No. Strict mode guarantees that if a call happens its <code>input</code> matches your <code>input_schema</code>, and that the tool <code>name</code> is valid. Whether a call happens at all is still the model's decision under <code>auto</code>.</p>
+  <h3>Why would forcing a tool call be removed rather than fixed?</h3>
+  <p>Forcing a call skips the model's thinking block, and is unsupported outright with manual extended thinking enabled. As thinking became the default behaviour rather than an opt-in, a flag that means "act first, do not reason" conflicts with the model's own execution shape, and the guarantee people actually wanted — valid arguments — is now available directly.</p>
+  <h3>Can I still force a tool call on older Claude models?</h3>
+  <p>Yes. Models in the earlier generations still accept <code>any</code> and <code>tool</code>, and the documentation suggests pairing <code>any</code> with <code>strict: true</code> there to get both occurrence and validity. That is why this tends to surface as a model-upgrade failure rather than an API change.</p>
+  <h3>Does switching tool_choice cost anything under prompt caching?</h3>
+  <p>Yes. Changing <code>tool_choice</code> invalidates cached message blocks, so message content is reprocessed on the next request; tool definitions and system prompts remain cached. A test that varies the parameter per request pays that miss repeatedly.</p>
+  <h3>What replaces forcing when I need a guaranteed JSON shape rather than an action?</h3>
+  <p>Structured outputs via <code>output_config.format</code>, which uses the same grammar pipeline as strict tool use. Note it is incompatible with citations (the API returns a 400) and with message prefilling.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/deep-dives/tool-capability-design/tool-schemas-and-contracts">Schemas, Contracts &amp; Defaults</a> — which keywords compile into the grammar, which are rejected, and which get silently demoted to prose.</li>
+    <li><a href="/concepts/constrained-decoding">Constrained Decoding</a> — the mechanism underneath both strict tool use and structured outputs.</li>
+    <li><a href="/deep-dives/tool-capability-design/structured-outputs-vs-tool-calls">Structured Outputs vs Tool Calls</a> — same trick underneath, different ergonomics above.</li>
+    <li><a href="/operations/agentops/changing-a-tool-schema">Changing a Tool Schema</a> — what a schema edit costs once a grammar is involved.</li>
+    <li><a href="/concepts/parallel-tool-calls">Parallel Tool Calls</a> — the other place the shape of a turn is decided before anything runs.</li>
+    <li><a href="/operations/agentops/model-deprecation-and-migration">Model Deprecation &amp; Migration</a> — why a model bump is a re-qualification, not a string replacement.</li>
+  </ul>
+  <h3>Primary sources:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools">Define tools</a> — the forced-tool-use restriction table, the thinking interaction, and the preamble note.</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use">Strict tool use</a> — what strict mode guarantees, and what it does not.</li>
+    <li><a href="https://platform.claude.com/docs/en/build-with-claude/structured-outputs">Structured outputs</a> — the schema subset, the per-request complexity limits, and the compatibility list.</li>
+  </ul>
+</section>
