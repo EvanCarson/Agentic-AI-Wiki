@@ -1,0 +1,126 @@
+<section class="phase">
+  <div class="phase-num">K17</div>
+  <div class="week">深入解析 &middot; 工具与能力设计</div>
+  <h2>你的智能体看板把那个坏掉的工具平均掉了。</h2>
+  <p class="goal">一个失败率 40% 的工具，占你 4% 的流量，只会把整体工具错误率推高 1.6 个百分点，而且不会点出任何名字——所以在一个智能体系统里，最有行动价值的缺陷，往往正是它看板上最不可见的那一个。本组里的每一条规则都是一个关于工具描述的假设；按工具粒度的遥测是唯一能检验它的实验，而那张表里最值钱的两列是重试率、以及调用次数为零的那些工具。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>把平均化那笔算术算一遍。</h3>
+
+    <p>智能体可观测性很快收敛到一组合理的度量：每任务 token、每回合延迟、任务成功率、每次解决的成本。要判断「智能体是否在工作」，这些是对的数字。要判断「该修什么」，这些是错的数字，原因只是一次乘法：</p>
+
+<pre class="standalone"><span class="c-cm"># 12 tools, 100,000 calls/day. one of them is broken.</span>
+                      calls      share    err rate    errors
+search_kb            52,000       52%        1.0%       520
+get_order            28,000       28%        0.8%       224
+list_shipments       12,000       12%        1.2%       144
+<span class="c-err">lookup_entitlement    4,000        4%       40.0%     1,600</span>
+...8 more             4,000        4%        1.0%        40
+                    -------               --------   ------
+                    100,000                   2.5%     2,528
+
+<span class="c-cm"># without the broken tool the fleet error rate is 0.9%.</span>
+<span class="c-cm"># with it, 2.5%. the dashboard moved 1.6 points and named nobody.</span></pre>
+
+    <p>现在跟着运维人员实际看到的东西走一遍。任务成功率掉了几个点，这读起来像是模型质量问题。每任务 token 上升了，因为每次失败都被重试，而每次重试都会把工具列表连同错误一起重新发一遍。P95 延迟因为同样的原因上升。三个指标都动了，三个都朝着「暗示这是模型问题」的方向动，而真正的缺陷是一个工具在五分之二的调用上返回错误。</p>
+
+    <p>这正是为什么多数智能体团队的<a class="xref" href="/zh/operations/evaluation-and-observability/failure-taxonomy-and-triage">失效分类</a>里，都有一个很大的桶叫「模型糊了」。那个桶里有相当一部分，是某个没人按工具维度聚合过错误率的工具。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>这张表，以及每一列凭什么留下。</h3>
+
+    <p>要做出来的产物是「每个工具一行」，而它小到反对意见从来不是成本，只是没人写过那条查询。按工具名分组，并在参数是结构化的地方按参数形态分组：</p>
+
+    <ul>
+      <li><strong>调用次数，以及占全部调用的比例。</strong>其余一切的分母；而它本身就是你的智能体实际在做什么的排名——而这可靠地不同于它的设计者预期的那样。</li>
+      <li><strong>被选中率 ÷ 被提供次数。</strong>这个工具出现在请求里的次数，对比它被选中的次数。这是整张表里唯一一列度量的是<em>描述</em>而不是实现。</li>
+      <li><strong>首次尝试成功率。</strong>不是成功率。两者之差就是下一列。</li>
+      <li><strong>重试率，按原因拆分。</strong>整张表里最有诊断价值的一个数字，在 STEP 4 里拆解。</li>
+      <li><strong>p50 与 p95 耗时。</strong>P95 在这里比在普通服务里更要紧，因为模型在等待期间一直吊着一场对话或一份计划——见<a class="xref" href="/zh/operations/agentops/timeouts-and-deadline-budgets">超时与截止预算</a>。</li>
+      <li><strong>错误分类，按类别计。</strong>Schema 拒绝、校验失败、未找到、权限拒绝、上游 5xx、超时。每类一个计数。单独一个 <code class="inline">errors</code> 列什么也说明不了，因为这五类有五个不同的主人。</li>
+      <li><strong>结果体积，p50 与 p95。</strong>每次调用返回的 token 数。上下文预算就是从这里漏掉的，而一旦你能看见它，<a class="xref" href="/zh/deep-dives/tool-capability-design/shaping-tool-results">塑形工具结果</a>就是补法。</li>
+      <li><strong>出错后的放弃率。</strong>在出错的那些调用里，智能体有多少次干脆放弃了整个任务？正是这一列把一个可靠性数字变成了一个产品数字。</li>
+    </ul>
+
+    <div class="callout">
+      <p>按参数形态分组，而不只按工具名，否则你会把两个不同的工具平均在一起。一个带 filters 调用的 <code class="inline">search(query, filters)</code>，行为和不带 filters 调用的同一个工具完全不同，而实践中通常是两种形态里的某一种承担了全部错误。好用的分组键是工具名加上「出现了哪些键」的集合——不是它们的值，值是无界的。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>先读那些零。</h3>
+
+    <p>把表升序排一下，最上面几行就是那些被提供过、却从未被选中的工具。这是智能体运维里最便宜的发现，也是最一贯被跳过的那一个——因为一个为展示活动而建的看板，对一个毫无活动的工具无话可说。</p>
+
+    <p>一个从未被选中的工具被收了两次费。在整个部署的生命期里，它在每一次请求中都消耗 token，这是<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-granularity">工具粒度</a>里被实测出来的选择准确率代价；而它还坐在智能体被授予的权限之内，所以这是白背着的<a class="xref" href="/zh/concepts/blast-radius">爆炸半径</a>。</p>
+
+    <p>但它并不自动可删。一个零有三种解释，而它们对应三种不同的行动：</p>
+
+<pre class="standalone"><span class="c-cm"># a zero call count, and what it actually means</span>
+nobody needs it                  &rarr; delete the tool            <span class="c-out">context back, surface gone</span>
+it is the incident/rollback tool &rarr; keep, move behind approval <span class="c-out">rare by design</span>
+the model cannot tell when       &rarr; the DESCRIPTION is broken  <span class="c-err">a bug, not an absence</span>
+
+<span class="c-cm"># the count is identical in all three cases. only the owner knows which.</span></pre>
+
+    <p>第三种才是有意思的那种，因为它正是本组所讨论的那件事的一次静默失败。一个模型从不选中的工具，在功能上等于从这个智能体身上缺席了，而智能体会用另一个工具把这活儿干得很差来补偿——通常是一个更通用的工具，这就是一个 <code class="inline">search</code> 工具最后去回答那些本该由一个专用查询精确回答的问题的由来。接近零的行读法相同：一个在一个月里只被选中 4 次、却对着一个明显用例的工具，是一个计数非零的描述问题。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>重试率是一个描述指标，不是一个可靠性指标。</h3>
+
+    <p>最能改变人想法的那个数字，是首次尝试成功率与最终成功率之间的差距。一个成功率 99%、但要到第三次尝试才到那儿的工具，不是一个可靠的工具；它是一个有耐心调用方的不可靠工具，而调用方正在为每一次尝试付出 token、延迟和上下文。</p>
+
+    <p>按「这次重试纠正了什么」拆开，归属就变得毫无歧义：</p>
+
+    <ul>
+      <li><strong>Schema 拒绝</strong>——参数没通过校验。错在你的<em>schema</em>，或者模型满足不了它。常见原因是没有默认值的必填字段、本该用枚举的地方放了自由文本、以及无法表达的约束；<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-schemas-and-contracts">Schema、契约与默认值</a>讲了哪些关键字真的会生效。</li>
+      <li><strong>语义重试</strong>——调用通过了校验、跑了、返回了没用的东西，于是模型换了参数再试。错在你的<em>描述</em>。这是<a class="xref" href="/zh/deep-dives/tool-capability-design/examples-in-the-tool-definition">工具定义里的示例</a>清空得最快的那一桶，因为模型在猜一种散文没有钉死的用法。</li>
+      <li><strong>错误消息重试</strong>——调用失败了，而模型原封不动地重试，或者以一种错误消息并未提示的方式重试。错在你的<em>错误消息</em>；<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-error-messages">工具错误消息</a>是完整的论证，而识别标志是一次逐字节重复同样参数的重试。</li>
+      <li><strong>瞬时故障</strong>——一个 5xx 或一次超时，重试后成功了。这一类，而且只有这一类，是可靠性问题，也是你的 SRE 看板本来就会给你看的那一类。</li>
+    </ul>
+
+    <p>四类里有三类是本组主题范围内的作者缺陷，而这三类在一个成功率列里全都不可见。关于第四类有一句警告：一个参数完全相同的重试循环，也正是一次工具故障变成一次成本事故的途径，因为每次尝试都会把上下文重新发一遍——<a class="xref" href="/zh/concepts/retry-amplification">重试放大</a>是它的机制，值得与错误本身分开单独报警。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>从一行到一次改动。</h3>
+
+    <p>只有当每个信号都映射到一次具体改动时，这张表才算把自己养活了。下面这五种是反复出现的：</p>
+
+<pre class="standalone"><span class="c-cm"># signal                                      &rarr; edit</span>
+zero / near-zero selections, obvious use case &rarr; rewrite the description, add an example
+high schema-rejection rate                    &rarr; add defaults; replace free text with an enum
+high semantic-retry rate                      &rarr; add examples; narrow the tool
+identical-argument retries after an error     &rarr; make the error state the fix
+p95 result size &gt; a few thousand tokens       &rarr; paginate or summarise the result
+one shape carries all the errors              &rarr; split the tool along the shape boundary
+never called AND nobody owns it               &rarr; delete it
+</pre>
+
+    <p>其中两条需要一句附注。因为某一种参数形态表现不佳就拆分工具，这个做法对的次数多到足以成为一条规则，但它会给工具列表加一行，而更长的列表所带来的选择准确率代价是真实存在的——所以一次拆分应当让旧工具退役，而不是和它并列摆着。另外，改写一段描述是在改动模型的输入，这意味着它是一次需要评测、而不是「发上去再看」的改动：先对着一组固定任务跑一遍，因为你想推动的那个生产信号要一周才读得出来，而且会被流量构成混淆。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>这张表告诉不了你什么。</h3>
+
+    <p>这里的每一个数字都以「模型选择了这次调用」为条件，这让整份数据成为一个幸存者样本。有三个值得记住的后果。</p>
+
+    <p>第一，<strong>缺失的那个工具压根不产生任何一行。</strong>一项智能体需要却没有的能力，会以「归因到模型的任务失败」的形式出现，而不是以工具表里的一个缺口出现。能找到它的工具只有两样：读失败的轨迹——<a class="xref" href="/zh/operations/evaluation-and-observability/retrospective-trace-review">回溯轨迹复核</a>——以及在离线评测里直接问智能体它本来想调什么。</p>
+
+    <p>第二，<strong>成功不等于正确。</strong>一个工具返回了 200、返回了对的形状、以及错的答案，而这张表里没有任何东西会注意到。按工具的遥测告诉你该去看哪个工具；它从不告诉你那件活儿干得对不对，那是<a class="xref" href="/zh/deep-dives/evaluating-agents/trajectory-and-process-evaluation">轨迹与过程评测</a>的职责。</p>
+
+    <p>第三，<strong>构成会在你脚下移动。</strong>表里每一个比率都是按流量加权的，所以用户诉求的变化会在任何地方都没有代码改动的情况下推动你的错误率。要比较同一个工具随时间变化的比率，而绝不要比较整体聚合值——整体聚合值正是 STEP 1 里把那个坏掉的工具藏起来的那个数字。</p>
+
+    <div class="callout tip">
+      <p><strong>照这个做。</strong>写一条查询：把你的工具调用 span 按「工具名 + 出现的参数键集合」分组，输出调用次数、被选中率 ÷ 被提供次数、首次尝试成功率、拆成 schema / 语义 / 错误消息 / 瞬时四类的重试率、p50 与 p95 耗时、p95 结果 token 数，以及按类别的错误计数。升序排序，把每一个零行和接近零的行当成一个问题带给它的主人。然后把其余各行按<em>贡献的错误绝对数</em>而不是错误率来排名，因为那个顺序就是修复清单——并且在每一次改动描述之后重读它，因为改描述就是改模型的输入，而这张表是它的效果唯一会显形的地方。</p>
+    </div>
+  </div>
+</section>

@@ -1,91 +1,130 @@
 <section class="phase">
   <div class="phase-num">V5</div>
-  <div class="week">Playbook · Voice &amp; Realtime Agents</div>
-  <h2>Tool use and state in voice: calling tools without dead air, confirming by ear.</h2>
-  <p class="goal">A text agent can think for four seconds and nobody notices. A voice agent that goes silent for four seconds has, as far as the caller is concerned, frozen or hung up. Tool calls are where voice agents most visibly break, because the backend latency that is invisible in chat becomes an audible hole in the conversation. The job is to make tool use <em>conversational</em>: never silent, confirmable by ear, and recoverable across a stateful call.</p>
+  <div class="week">Playbook &middot; Voice &amp; Realtime Agents</div>
+  <h2>Tool use and state in voice: the dead air is solved, the staleness is not.</h2>
+  <p class="goal">Asynchronous tool calls are now a platform feature in both major realtime APIs, which means the four seconds of dead air you were designing around is no longer your problem &mdash; and the problem it leaves behind is worse. The conversation keeps moving while the tool runs, so a result can land as the answer to a question the caller has already withdrawn. Stop asking "how do I cover the latency" and start asking "what is this result still valid for when it arrives", because that is the question the APIs now force you to answer per result.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>Speak before, during, and after the tool call.</h3>
+    <h3>The hole stopped being yours to dig out of.</h3>
 
-    <p>The single highest-leverage technique in voice tooling: emit a verbal acknowledgement <em>before</em> the tool latency lands, so the caller hears a human-shaped pause, not a dead line.</p>
+    <p>A text agent can think for four seconds and nobody notices. A voice agent that goes silent for four seconds has, to the caller, frozen or hung up &mdash; and the baseline it is being judged against is tight: Stivers and colleagues measured turn transitions across ten languages in <em>PNAS</em> in 2009 and found the median gap between one speaker finishing and the next starting sits near 200 milliseconds.</p>
 
-<pre class="trace"><span class="c-out">caller: "what's my balance?"
-  t+0.2s  agent: "Let me pull that up..."   &lt;-- cover starts
-  t+0.3s  [tool: get_balance() dispatched]
-  t+1.6s  [tool returns]
-  t+1.8s  agent: "Your balance is $2,481.10."
-silence the caller actually experienced: ~0ms</span></pre>
+    <p>The first-generation answer was verbal cover: say "let me pull that up" before the latency lands, so the caller hears a human-shaped pause rather than a dead line. OpenAI's Realtime API exposes this as preambles. It still works and you should still do it, with one rule &mdash; the cover must be true regardless of the result. "Let me check that" is fine. "Looks like you're all paid up", before the tool returns, is how agents lie.</p>
 
-    <p>OpenAI's Realtime API exposes this directly as <strong>preambles</strong> — the model speaks a short filler while a function call is in flight. The preamble must be generic enough to be true regardless of the result ("let me check that"), never a guess at the answer ("looks like you're all paid up" before the tool returns is how agents lie).</p>
-  </div>
+    <p>What changed is that the serial loop is no longer the default. Per OpenAI's own developer notes, the Realtime API &mdash; unlike the Responses API, which forces a function response immediately after the function call &mdash; lets a client keep the session going while a function call is pending. Google's Live API goes further: function calls there are <strong>non-blocking by default</strong>, which is to say the platform assumes the conversation continues while your tool runs, and you opt into blocking rather than out of it.</p>
 
-  <div class="step">
-    <div class="step-num">STEP 2</div>
-    <h3>Tool calls are async; the conversation does not block on them.</h3>
-
-    <p>In a text agent the loop is naturally serial: call tool, wait, continue. In voice you cannot freeze the audio channel while waiting. The tool call runs as an async task; the agent stays live on the line, able to acknowledge, answer a clarifying sub-question, or absorb a barge-in while the backend works.</p>
-
-<pre class="standalone"><span class="c-cm"># voice/tool_runtime.py — never block the audio loop</span>
-<span class="c-kw">async def</span> <span class="c-fn">on_tool_call</span>(call, session):
-    <span class="c-kw">await</span> session.say(filler_for(call))      <span class="c-cm"># cover now</span>
-    task = asyncio.create_task(run(call))     <span class="c-cm"># off the path</span>
-    <span class="c-kw">while</span> <span class="c-kw">not</span> task.done():
-        <span class="c-kw">if</span> session.user_started_talking():
-            <span class="c-kw">await</span> session.yield_floor()       <span class="c-cm"># caller wins</span>
-        <span class="c-kw">await</span> asyncio.sleep(<span class="c-st">0.05</span>)
-    <span class="c-kw">return</span> task.result()</pre>
-
-    <div class="callout warn">
-      <p>Run independent tool calls in <strong>parallel</strong>, never sequentially — three serial 400 ms calls is a 1.2 s hole; three parallel ones is 400 ms. Voice removes the slack that hides serial tool latency in text agents, so the parallelism you could be lazy about there is mandatory here.</p>
+    <div class="callout">
+      <p>Parallelism is still mandatory and it is still the cheapest win: three serial 400 ms calls is a 1.2 s hole, three parallel ones is 400 ms. Voice removes the slack that hides serial tool latency in a chat UI. But note what async changes about this &mdash; the reason to parallelise is no longer "the caller is waiting", it is "every extra second is another second in which the conversation can invalidate the result".</p>
     </div>
   </div>
 
   <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Two clocks now run, and the tool is on the slower one.</h3>
+
+    <p>This is the step that reframes everything else. Once the audio channel is free, a tool call is a request issued against a conversation state that is still changing. The backend has one clock; the conversation has another, faster one, driven by a caller who can revise, cancel or wander at any moment.</p>
+
+<pre class="trace"><span class="c-out">t+0.0  caller: "what's the cancellation fee on my 7pm booking?"
+t+0.2  agent:  "let me check that..."              &lt;-- cover
+t+0.3  [tool: get_fee(booking=7pm) dispatched]
+t+1.1  caller: "actually, I'll just move it to 8"   &lt;-- slot changed
+t+1.4  agent:  "sure, let me look at 8pm..."
+t+2.6  [get_fee returns: $25 for the 7pm booking]   &lt;-- valid. useless.
+       the hole is gone. the answer is to a withdrawn question.</span></pre>
+
+    <p>Nothing failed here. The tool was correct, fast and well-formed. The defect is that the result arrived into a conversation whose slots had moved, and the naive handling &mdash; speak every result when it lands &mdash; produces an agent that announces a $25 fee for a booking the caller just abandoned. On a phone call that reads as not listening, which is the one impression a voice agent cannot recover from.</p>
+
+    <p>There is a vendor-documented second-order version of this, and it is worth knowing because it is counter-intuitive. OpenAI's developer notes report that the model sometimes <em>hallucinates the content of a nonexistent function response</em> &mdash; mitigated in the GA models with placeholder responses, so the model says it is still waiting. Read that mechanism: the model is live on the line with a turn to fill and no result yet, so it fills the turn. Async tool calling hands the model a reason to invent, and the fix was to give it something honest to say instead.</p>
+  </div>
+
+  <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>Confirm side effects by ear, before they happen.</h3>
+    <h3>The API now asks you, per result, whether it may speak.</h3>
+
+    <p>Google's Live API makes the staleness decision explicit in a way that is worth adopting even if you never use it, because the API shape is the right mental model. Tool declarations can be marked <code class="inline">behavior: NON_BLOCKING</code>, and then &mdash; crucially &mdash; <strong><code class="inline">scheduling</code> is set in the function <em>response</em>, not in the declaration.</strong> You decide at the moment the result lands, with the conversation in front of you:</p>
+
+<pre class="standalone"><span class="c-cm"># Gemini Live API: scheduling travels with the RESULT, not the tool</span>
+INTERRUPT   <span class="c-cm"># cut the current generation. the caller needs this now.</span>
+WHEN_IDLE   <span class="c-cm"># wait for the current turn to finish, then speak. the default.</span>
+SILENT      <span class="c-cm"># take the result into state. say nothing.</span>
+
+<span class="c-cm"># SILENT is the staleness answer, and it is the one nobody reaches for</span>
+<span class="c-cm"># until they have shipped the $25-fee bug above.</span></pre>
+
+    <p>Three practical notes. <code class="inline">WHEN_IDLE</code> is the default when scheduling is omitted on supported models, which is the safe default and also the one that will happily speak a stale result the moment the agent stops talking. Support is uneven &mdash; Google's docs note that asynchronous function calling is not yet supported in Gemini 3.1 Flash Live, and the Gemini 3.8 Live Extended Thinking variant allows <code class="inline">NON_BLOCKING</code> calls without explicit scheduling configurations &mdash; so check the model, not the API. And if you are on a stack without this knob, build it: the decision is yours whether or not the vendor named it.</p>
+
+    <div class="callout warn">
+      <p><code class="inline">INTERRUPT</code> is the one to use sparingly, because interrupting your own agent mid-sentence is indistinguishable, to the caller, from the agent interrupting <em>them</em>. Reserve it for results that change what the caller should do right now &mdash; a declined card, a safety-relevant fact &mdash; and never for a result that is merely ready. The same asymmetry governs <a class="xref" href="/playbooks/voice-realtime-agents/turn-taking-and-barge-in">turn-taking and barge-in</a>.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Classify every tool by what makes its result stale, then stamp it.</h3>
+
+    <p>You cannot decide <code class="inline">SILENT</code> against <code class="inline">WHEN_IDLE</code> ad hoc at three in the morning. The decision is a property of the tool, and there are four classes:</p>
+
+    <ul>
+      <li><strong>Timeless.</strong> A reference lookup &mdash; store hours, a policy text, a unit conversion. Nothing in the conversation can invalidate it. Speak it whenever.</li>
+      <li><strong>Slot-dependent.</strong> A quote, an availability check, a fee &mdash; computed <em>from</em> the conversation's current values. The example in STEP 2 lives here, and this class is the whole reason this step exists.</li>
+      <li><strong>World-dependent.</strong> A balance, an inventory count, a delivery status. The conversation cannot invalidate it but the world can, and the window is now long enough to matter.</li>
+      <li><strong>Mutating.</strong> A booking, a cancellation, a payment. These are not a staleness problem, they are a confirmation problem &mdash; STEP 5.</li>
+    </ul>
+
+    <p>For the slot-dependent class the mechanism that works is cheap: <strong>stamp every dispatched call with a hash of the slots it was computed from, and compare on arrival.</strong></p>
+
+<pre class="standalone"><span class="c-cm"># voice/tool_runtime.py - a result is valid for the state it was asked about</span>
+<span class="c-kw">async def</span> <span class="c-fn">dispatch</span>(call, session):
+    stamp = session.slots.fingerprint(call.depends_on)   <span class="c-cm"># e.g. {"time","party"}</span>
+    <span class="c-kw">await</span> session.say(filler_for(call))                   <span class="c-cm"># cover, still worth it</span>
+    <span class="c-kw">return</span> <span class="c-kw">await</span> run(call), stamp
+
+<span class="c-kw">async def</span> <span class="c-fn">on_result</span>(result, stamp, call, session):
+    <span class="c-kw">if</span> stamp != session.slots.fingerprint(call.depends_on):
+        <span class="c-kw">if</span> call.cheap_to_rerun:
+            <span class="c-kw">return</span> <span class="c-kw">await</span> dispatch(call.rebound(session.slots), session)
+        <span class="c-kw">return</span> SILENT                                     <span class="c-cm"># state only. do not speak.</span>
+    <span class="c-kw">return</span> WHEN_IDLE</pre>
+
+    <p>The <code class="inline">depends_on</code> set is the design work, and it is worth doing by hand per tool &mdash; a fee quote depends on time and party size but not on the caller's name, and over-declaring the dependency set turns every result stale and reintroduces the dead air you just removed. This is the voice-loop instance of a general problem; <a class="xref" href="/deep-dives/agent-security/time-of-check-to-time-of-use">time-of-check to time-of-use</a> has the full taxonomy of what drifts inside the window, and <a class="xref" href="/concepts/goal-drift">goal drift</a> covers the case where what moved was the caller's intent rather than the state.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Confirm by ear &mdash; against the current slots, not the ones the tool used.</h3>
 
     <p>A voice agent cannot show a confirmation dialog. The confirmation <em>is</em> the spoken turn, and for any irreversible action it is mandatory: read the consequential parameters back in the caller's terms and require an explicit yes before the tool fires.</p>
 
 <pre class="standalone"><span class="c-cm"># confirm BEFORE the mutating call, not after</span>
 agent: <span class="c-st">"So that's cancelling the 7pm reservation
-        for four at Nopa tonight — shall I?"</span>
+        for four at Nopa tonight - shall I?"</span>
 caller: <span class="c-st">"yes"</span>
   &rarr; only NOW dispatch cancel_reservation(...)</pre>
 
-    <p>This is the same read-back that fixes the STT tax (see <code class="inline">speech-stack</code>): on a lossy audio channel, the confirmation turn is the error-correcting code for both mishearing <em>and</em> wrong intent. Skip it only for read-only, reversible actions.</p>
-  </div>
+    <p>Two reasons this read-back is load-bearing, not politeness. On a lossy audio channel it is the error-correcting code for mishearing as well as for wrong intent &mdash; the same argument as <a class="xref" href="/playbooks/voice-realtime-agents/alphanumerics-over-voice">alphanumerics over voice</a>, where the channel itself is the unreliable component. And under async tool calls it is the one point where the two clocks are forced back into sync, because a confirmation is only meaningful about the state at the instant it is given.</p>
 
-  <div class="step">
-    <div class="step-num">STEP 4</div>
-    <h3>State must survive a stateful, interruptible call.</h3>
+    <p>Which yields the rule that the async world adds to the old advice: <strong>re-read the current slots in the confirmation, never the slots a pending lookup was issued against.</strong> If an availability check was dispatched for 7pm and the caller has since said 8, the confirmation must say 8pm even though the only data you hold is about 7pm &mdash; which means you either re-run the check or you tell the caller you are checking 8pm now. What you must not do is confirm the value your data happens to describe.</p>
 
-    <p>A voice call is one long stateful session, and the caller can interrupt, change their mind, and revisit a slot ("actually, make it 8pm") at any point. The agent's state is not "the transcript so far" — it is the structured set of slots and pending actions, and it must track what was <em>confirmed</em>, what is <em>tentative</em>, and what the caller <em>actually heard</em>.</p>
+    <p>State for a stateful call therefore has three layers, and the transcript is none of them:</p>
 
     <ul>
       <li><strong>Slot state, not transcript state.</strong> Track <code class="inline">{party: 4, time: 8pm (was 7pm), date: today}</code>, not a wall of text to re-parse every turn.</li>
-      <li><strong>Confirmed vs tentative.</strong> A value the caller corrected after you read it back is confirmed; one only mentioned in passing is tentative and must be confirmed before any mutation.</li>
-      <li><strong>Spoken vs generated.</strong> If a barge-in truncated the agent mid-sentence, state must reflect what was <em>said aloud</em>, or the agent will reference a number the caller never heard.</li>
-    </ul>
-  </div>
-
-  <div class="step">
-    <div class="step-num">STEP 5</div>
-    <h3>Slow and failed tools are conversational events.</h3>
-
-    <p>A backend that takes eight seconds, or fails, is not an exception to log and swallow — the caller is on the line and will hear it. Give every tool call a conversational timeout and a spoken contingency.</p>
-
-    <ul>
-      <li><strong>Timeout with a spoken exit.</strong> If the tool exceeds its budget, say so honestly ("that's taking longer than usual — can I call you back, or hold a moment?") rather than narrating filler forever.</li>
-      <li><strong>Degrade, don't freeze.</strong> On failure, offer the next best path (a callback, a human, a retry) — never silence, never an infinite "still working on that."</li>
-      <li><strong>Idempotency under interruption.</strong> A barge-in or hang-up mid-tool must not double-charge or double-book; mutating calls need idempotency keys exactly as in text agents, but the failure here is also audible.</li>
+      <li><strong>Confirmed against tentative.</strong> A value the caller corrected after you read it back is confirmed; one mentioned in passing is tentative, and no mutating call may depend on a tentative slot.</li>
+      <li><strong>Spoken against generated.</strong> If a barge-in truncated the agent mid-sentence, state must reflect what was <em>said aloud</em> &mdash; otherwise the agent references a number the caller never heard, which is the most disorienting failure in this entire playbook.</li>
     </ul>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 6</div>
-    <h3>The honest tradeoff.</h3>
+    <h3>Failure, idempotency, and the honest trade-off.</h3>
 
-    <p><strong>Every cover phrase you add to hide tool latency is conversational time the caller did not ask for; padding the call with filler is its own failure mode — the goal is fast tools, and verbal cover is a tax on slowness, not a substitute for fixing it.</strong></p>
+    <p>A backend that takes eight seconds or fails is not an exception to log and swallow &mdash; the caller is on the line and will hear it. Give every tool call a conversational deadline and a spoken contingency: if it exceeds the budget, say so honestly ("that's taking longer than usual &mdash; can I call you back, or hold a moment?") rather than narrating filler forever, and on failure offer the next best path &mdash; a callback, a human, a retry. Never silence, never an endless "still working on that". <a class="xref" href="/playbooks/voice-realtime-agents/voice-failure-modes">Voice failure modes</a> has the catalogue; <a class="xref" href="/playbooks/voice-realtime-agents/escalation-and-warm-transfer">escalation and warm transfer</a> is where the good exits live.</p>
+
+    <p>Idempotency gets strictly harder under async, and this is the part most teams discover in production. A mutating call is now in flight while the caller can still speak, so a barge-in, a correction or a hang-up can all land between dispatch and completion. The key must be derived from the <em>confirmed slot set</em> rather than from the turn or a timestamp, so that a repeated confirmation of the same booking collapses into one write and a confirmation of a <em>changed</em> booking does not &mdash; <a class="xref" href="/operations/agentops/idempotency-and-retries">idempotency and retries</a> covers the general construction, and the voice-specific addition is that the double-booking here is also audible.</p>
+
+    <div class="callout tip">
+      <p><strong>The honest trade-off.</strong> Async tool calling buys audio continuity and charges you a staleness check you now have to write. Verbal cover is a tax on slow tools, not a substitute for fixing them &mdash; and padding a call with filler is its own failure mode, because conversational time the caller did not ask for is still time. So: fix the slow tool first, parallelise what is left, declare a <code class="inline">depends_on</code> set per tool, default slot-dependent results to silence rather than speech, and make the confirmation turn read the state as it is now. If you ship exactly one thing from this page, ship the slot fingerprint &mdash; it is about thirty lines and it removes the failure that makes an agent sound like it was not listening.</p>
+    </div>
   </div>
 </section>
