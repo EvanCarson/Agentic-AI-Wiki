@@ -1,0 +1,126 @@
+<section class="phase">
+  <div class="phase-num">K17</div>
+  <div class="week">Deep Dive &middot; Tool &amp; Capability Design</div>
+  <h2>Your agent dashboard averages away the broken tool.</h2>
+  <p class="goal">One tool failing 40% of the time, on 4% of your traffic, moves your overall tool error rate by 1.6 points and names nothing &mdash; so the most actionable defect in an agent system is routinely the least visible one on its dashboard. Every rule in this group is a hypothesis about a tool description; per-tool telemetry is the only experiment that tests it, and the two most valuable columns in that table are the retry rate and the tools whose call count is zero.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The arithmetic of averaging, worked once.</h3>
+
+    <p>Agent observability converged fast on a sensible set of measures: tokens per task, latency per turn, task success rate, cost per resolution. Those are the right numbers for deciding whether the agent is working. They are the wrong numbers for deciding what to fix, and the reason is a single multiplication:</p>
+
+<pre class="standalone"><span class="c-cm"># 12 tools, 100,000 calls/day. one of them is broken.</span>
+                      calls      share    err rate    errors
+search_kb            52,000       52%        1.0%       520
+get_order            28,000       28%        0.8%       224
+list_shipments       12,000       12%        1.2%       144
+<span class="c-err">lookup_entitlement    4,000        4%       40.0%     1,600</span>
+...8 more             4,000        4%        1.0%        40
+                    -------               --------   ------
+                    100,000                   2.5%     2,528
+
+<span class="c-cm"># without the broken tool the fleet error rate is 0.9%.</span>
+<span class="c-cm"># with it, 2.5%. the dashboard moved 1.6 points and named nobody.</span></pre>
+
+    <p>Now follow what the operator actually sees. Task success is down a few points, which reads as model quality. Tokens per task are up, because every failure is retried and each retry re-sends the tool list plus the error. P95 latency is up for the same reason. Three metrics moved, all three in the direction that suggests a model problem, and the actual defect is one tool returning an error on two-fifths of its calls.</p>
+
+    <p>This is why the <a class="xref" href="/operations/evaluation-and-observability/failure-taxonomy-and-triage">failure taxonomy</a> of most agent teams has a large bucket labelled "model got confused". A fair share of that bucket is a tool whose error rate nobody per-tool-aggregated.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The table, and why each column earns its place.</h3>
+
+    <p>The artefact to build is one row per tool, and it is small enough that the objection is never cost, only that nobody has written the query. Group by tool name and, where arguments are structured, by argument shape:</p>
+
+    <ul>
+      <li><strong>Calls, and share of all calls.</strong> The denominator for everything else, and on its own the ranking of what your agent actually does &mdash; which is reliably different from what its designers expected.</li>
+      <li><strong>Selection rate against offered.</strong> How often this tool was in the request versus how often it was chosen. This is the only column that measures the <em>description</em> rather than the implementation.</li>
+      <li><strong>First-attempt success.</strong> Not success. The difference between the two is the next column.</li>
+      <li><strong>Retry rate, split by cause.</strong> The single most diagnostic number in the table, decomposed in STEP 4.</li>
+      <li><strong>p50 and p95 duration.</strong> P95 matters more than for a normal service, because the model is holding a conversation or a plan open while it waits &mdash; see <a class="xref" href="/operations/agentops/timeouts-and-deadline-budgets">timeouts &amp; deadline budgets</a>.</li>
+      <li><strong>Error taxonomy, by class.</strong> Schema rejection, validation failure, not-found, permission denied, upstream 5xx, timeout. One count each. A single <code class="inline">errors</code> column tells you nothing, because these five have five different owners.</li>
+      <li><strong>Result size, p50 and p95.</strong> Tokens returned per call. This is where context budget leaks, and <a class="xref" href="/deep-dives/tool-capability-design/shaping-tool-results">shaping tool results</a> is the fix once you can see it.</li>
+      <li><strong>Abandonment after error.</strong> Of the calls that errored, how often did the agent give up on the task entirely? This is the column that converts a reliability number into a product number.</li>
+    </ul>
+
+    <div class="callout">
+      <p>Group by argument shape, not just by tool name, or you will average two different tools together. A <code class="inline">search(query, filters)</code> called with filters behaves nothing like the same tool called without them, and in practice one of the two shapes is usually carrying all the errors. The grouping key that works is the tool name plus the set of keys present &mdash; not their values, which are unbounded.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Read the zeros first.</h3>
+
+    <p>Sort the table ascending and the top rows are the tools that were offered and never chosen. This is the cheapest finding in agent operations and the one most consistently skipped, because a dashboard built to show activity has nothing to show for a tool with none.</p>
+
+    <p>A never-chosen tool is charged for twice. It consumes tokens in every request for the life of the deployment, which is the measured selection-accuracy cost in <a class="xref" href="/deep-dives/tool-capability-design/tool-granularity">tool granularity</a>, and it sits inside the agent's granted authority, so it is <a class="xref" href="/concepts/blast-radius">blast radius</a> carried for no benefit.</p>
+
+    <p>What it is not is automatically deletable. There are three explanations for a zero and they take three different actions:</p>
+
+<pre class="standalone"><span class="c-cm"># a zero call count, and what it actually means</span>
+nobody needs it                  &rarr; delete the tool            <span class="c-out">context back, surface gone</span>
+it is the incident/rollback tool &rarr; keep, move behind approval <span class="c-out">rare by design</span>
+the model cannot tell when       &rarr; the DESCRIPTION is broken  <span class="c-err">a bug, not an absence</span>
+
+<span class="c-cm"># the count is identical in all three cases. only the owner knows which.</span></pre>
+
+    <p>The third case is the interesting one, because it is a silent failure of exactly the thing this group is about. A tool the model never selects is functionally absent from the agent, and the agent compensates by doing the job badly with a different tool &mdash; usually a more general one, which is how a <code class="inline">search</code> tool ends up answering questions a purpose-built lookup would have answered exactly. Near-zero rows have the same reading: a tool chosen 4 times in a month against an obvious use case is a description problem with a non-zero count.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Retry rate is a description metric, not a reliability metric.</h3>
+
+    <p>The number that changes the most minds is the gap between first-attempt success and eventual success. A tool at 99% success that gets there on the third attempt is not a reliable tool; it is an unreliable tool with a patient caller, and the caller is paying for every attempt in tokens, latency and context.</p>
+
+    <p>Decomposed by what the retry corrected, the ownership becomes unambiguous:</p>
+
+    <ul>
+      <li><strong>Schema rejection</strong> &mdash; the arguments did not validate. Your <em>schema</em> is at fault, or the model cannot satisfy it. Required fields with no default, free-text fields where an enum belongs, and unexpressible constraints are the usual causes; <a class="xref" href="/deep-dives/tool-capability-design/tool-schemas-and-contracts">schemas, contracts &amp; defaults</a> covers which keywords actually bind.</li>
+      <li><strong>Semantic retry</strong> &mdash; the call validated, ran, and returned something useless, so the model tried different arguments. Your <em>description</em> is at fault. This is the bucket that <a class="xref" href="/deep-dives/tool-capability-design/examples-in-the-tool-definition">examples in the tool definition</a> empties fastest, because the model is guessing at usage the prose did not pin down.</li>
+      <li><strong>Error-message retry</strong> &mdash; the call failed and the model retried identically, or retried in a way the error did not suggest. Your <em>error message</em> is at fault; <a class="xref" href="/deep-dives/tool-capability-design/tool-error-messages">tool error messages</a> is the whole argument, and the telltale is a retry that repeats the same arguments byte for byte.</li>
+      <li><strong>Transient</strong> &mdash; a 5xx or a timeout, retried and succeeded. This, and only this, is a reliability problem, and it is the one your SRE dashboard already shows you.</li>
+    </ul>
+
+    <p>Three of the four categories are authored defects in this group's subject matter, and all three are invisible in a success-rate column. One warning about the fourth: an identical-arguments retry loop is also how a tool failure becomes a cost incident, because each attempt re-sends the context &mdash; <a class="xref" href="/concepts/retry-amplification">retry amplification</a> is the mechanism and it is worth alerting on separately from the error itself.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>From a row to an edit.</h3>
+
+    <p>The table earns its keep only if each signal maps to a specific change. These are the five that recur:</p>
+
+<pre class="standalone"><span class="c-cm"># signal                                      &rarr; edit</span>
+zero / near-zero selections, obvious use case &rarr; rewrite the description, add an example
+high schema-rejection rate                    &rarr; add defaults; replace free text with an enum
+high semantic-retry rate                      &rarr; add examples; narrow the tool
+identical-argument retries after an error     &rarr; make the error state the fix
+p95 result size &gt; a few thousand tokens       &rarr; paginate or summarise the result
+one shape carries all the errors              &rarr; split the tool along the shape boundary
+never called AND nobody owns it               &rarr; delete it
+</pre>
+
+    <p>Two of these deserve a caveat. Splitting a tool because one argument shape misbehaves is the right move often enough to be a rule, but it adds a row to the tool list, and the selection-accuracy cost of a longer list is real &mdash; so a split should retire the old tool rather than sit alongside it. And rewriting a description is a change to the model's input, which means it is a change that needs an eval, not a deploy-and-watch: run it against a fixed set of tasks first, because the production signal you are trying to move takes a week to read and will be confounded by traffic mix.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What the table cannot tell you.</h3>
+
+    <p>Every number here is conditioned on the model having chosen the call, which makes the whole dataset a survivorship sample. Three consequences worth holding onto.</p>
+
+    <p>First, <strong>the tool that is missing produces no row at all.</strong> A capability the agent needed and did not have shows up as a task failure attributed to the model, not as a gap in the tool table. The only instruments that find it are a read of failed trajectories &mdash; <a class="xref" href="/operations/evaluation-and-observability/retrospective-trace-review">retrospective trace review</a> &mdash; and asking the agent, in an offline eval, what it would have called.</p>
+
+    <p>Second, <strong>success does not mean correct.</strong> A tool returns a 200 and the right shape and the wrong answer, and nothing in this table notices. Per-tool telemetry tells you which tool to look at; it never tells you whether the work was right, which is the job of <a class="xref" href="/deep-dives/evaluating-agents/trajectory-and-process-evaluation">trajectory and process evaluation</a>.</p>
+
+    <p>Third, <strong>the mix moves under you.</strong> Every rate in the table is weighted by traffic, so a change in what users ask for will move your error rate with no code change anywhere. Compare rates within a tool over time, never the fleet aggregate &mdash; the fleet aggregate is the number that hid the broken tool in STEP 1.</p>
+
+    <div class="callout tip">
+      <p><strong>Do this.</strong> Write one query: group your tool-call spans by tool name plus the set of argument keys, and emit calls, selection rate against offered, first-attempt success, retry rate split into schema / semantic / error-message / transient, p50 and p95 duration, p95 result tokens, and error counts by class. Sort ascending and take every zero and near-zero row to its owner as a question. Then rank the rest by <em>errors contributed</em> rather than error rate, because that ordering is the fix list &mdash; and re-read it after every change to a description, since a description change is a change to the model's input and this table is the only place its effect becomes visible.</p>
+    </div>
+  </div>
+</section>
