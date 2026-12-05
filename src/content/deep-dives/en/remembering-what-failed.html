@@ -1,0 +1,115 @@
+<section class="phase">
+  <div class="phase-num">M16</div>
+  <div class="week">Deep Dive &middot; Memory &amp; Context Engineering</div>
+  <h2>Remembering what failed: the highest-value memory write, and the only one that can make the agent worse than having none.</h2>
+  <p class="goal">Agents re-pay for the same dead ends every session because memory write paths fire on completion, and a dead end completes nothing — so the most expensive thing an agent knows is routinely the thing it never writes down. The catch is that the obvious fix is measurably dangerous: in a 2026 study, agents carrying standard reflection memory took seven to eight trials on tasks they solved in one with memory switched off. Store the failure, never the agent's explanation of it.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The write path only fires on success, and nobody notices the bill.</h3>
+
+    <p>Look at where your memory writes are triggered from. Almost every production design — and every <a class="xref" href="/deep-dives/memory-and-context/memory-write-path-architectures">write-path architecture</a> that ships by default in a memory product — hangs the write off a completed task, a final assistant message, or an explicit "remember this". All three are success-shaped. A trajectory that spent nine steps discovering that the export API ignores its <code class="inline">format</code> parameter and then gave up produces no artifact at all: the session ends, the context is discarded, and the next run starts from the same prior.</p>
+
+    <p>The cost is easy to under-count because it never appears as a failure. It appears as a slightly long run. Take a task that needs twelve productive steps and reliably burns four on one dead end before finding the way around it. At a 2,000-token average per step and the quadratic re-send that makes <a class="xref" href="/concepts/agent-cost-control">agent cost</a> what it is, those four steps do not cost four steps' worth of tokens — they sit in the transcript for the remaining eight, and the whole run pays for them nine more times. Run that task a thousand times a month and you are buying the same discovery a thousand times, at full price, with a p99 that includes the runs where the agent never found the way around it at all.</p>
+
+    <p>So the prize is real: a store of what did not work is the cheapest accuracy-and-latency win available to a mature agent, and it is sitting in traces you already retain. The reason to be careful is not that the prize is small.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The experiment that should change how you build this.</h3>
+
+    <p>In <em>Honest Lying: Understanding Memory Confabulation in Reflexive Agents</em> (Dixit, Kamal and Oates; arXiv 2605.29463, v2 dated 31 May 2026, presented at an ICML 2026 workshop on failure modes in agentic AI), the authors ran reflection-style agents on ALFWorld and HumanEval and looked at what the agents actually wrote after a failure. The agents stored confident, incorrect interpretations of <em>what the task was</em> and then kept acting on those interpretations across subsequent trials — even though the environment reset to the correct task each time. The paper names the behaviour memory confabulation and measures it with a Reflection Repetition Rate (RRR).</p>
+
+    <p>The number that matters for an architecture decision is the control. As the paper reports it, tasks that the memory-equipped agents needed seven to eight trials to solve were solved in one trial with memory switched off. The memory was not failing to help. It was the cause of the repeated failure, and it was causal rather than correlational precisely because removing it removed the problem.</p>
+
+    <p>The mechanism is worth stating plainly, because it generalises past that benchmark. After a failure, you ask the agent to explain what went wrong. It generates that explanation under the one condition least compatible with producing a good one: it has just demonstrated that its model of the task is wrong. The explanation inherits the misunderstanding, gets written to the store, and on the next attempt is retrieved and presented to the model not as a guess but as <em>a thing it knows</em>. A fabricated premise in context is bad; a fabricated premise that arrives with the authority of memory and survives every reset is worse, and it is the same failure surface as <a class="xref" href="/deep-dives/memory-and-context/memory-poisoning-defenses">memory poisoning</a> with no attacker in it.</p>
+
+    <div class="callout warn"><p>"Write a post-mortem and prepend it next time" is the default reflection recipe and it is the one configuration the evidence says can invert the sign of your memory layer. If you ship it, ship the memory-off arm of your eval alongside it, because that arm is the only thing that will tell you.</p></div>
+
+    <p>One more result from the same paper keeps you honest about what you are buying. A replication with a smaller model removed task-identity confabulation entirely — a 100% correct-object-mention rate — and still solved only 2 of 16 environments, identical to the no-memory baseline. Fixing confabulation and raising capability are independent axes. A clean failure store makes a capable agent faster; it does not make an incapable one succeed.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Store observations the trace can prove; let the model summarise, never diagnose.</h3>
+
+    <p>The paper's own mitigation points at the design rule: it replaced open-ended self-diagnosis with programmatic extraction of trajectory-level failure signals, and reports correct object mention rising from 0% to 86%, RRR falling from 0.64 to 0.10, and 3 of 16 frozen ALFWorld environments solved. The intervention is not a better prompt. It is moving the authorship of the record out of the model.</p>
+
+    <p>Practically: a failure record should be derivable from the <a class="xref" href="/concepts/trajectories">trajectory</a> by code. Which tool was called, with which normalised arguments, in which environment version, and what came back — the status code, the exception type, the assertion that failed, the first line of stderr. None of that requires an opinion. The model's permitted contribution is a one-line human-readable label, and even that should be constrained to quoting from the observation it is labelling.</p>
+
+<pre class="standalone"><span class="c-cm"># Trace-derived. Every field is a fact a replay could reproduce.</span>
+{
+  <span class="c-st">"key"</span>:      <span class="c-st">"export_report(format=csv, range=90d)"</span>,   <span class="c-cm"># normalised call</span>
+  <span class="c-st">"observed"</span>: <span class="c-st">"422 unsupported_format: only xlsx, pdf"</span>,  <span class="c-cm"># verbatim</span>
+  <span class="c-st">"env"</span>:      <span class="c-st">"reports-api@2026-11-18"</span>,                  <span class="c-cm"># what world this was</span>
+  <span class="c-st">"seen"</span>:     [<span class="c-st">"2026-11-20"</span>, <span class="c-st">"2026-11-27"</span>],               <span class="c-cm"># independent confirmations</span>
+  <span class="c-st">"scope"</span>:    <span class="c-st">"this tool, this argument"</span>,                <span class="c-cm"># NOT "exports are broken"</span>
+  <span class="c-st">"retest_after"</span>: <span class="c-st">"2026-12-18"</span>                          <span class="c-cm"># a claim with an expiry</span>
+}
+
+<span class="c-err"># What the model wanted to write instead:</span>
+<span class="c-err"># "The reporting system does not support programmatic export. Use the UI."</span>
+<span class="c-out"># One unscoped sentence, no provenance, no expiry, and wrong.</span></pre>
+
+    <p>Note what the bad version does. It generalises one argument rejection into a property of the whole subsystem, drops the evidence that would let a later reader check it, and carries no date — so it will still be shaping behaviour long after someone adds CSV support. The rule-extraction style of experience memory, where an agent contrasts successes and failures into reusable heuristics, is useful and is exactly where this failure mode lives: the heuristic is a generalisation, and a generalisation from one episode is a confabulation with better formatting. If you extract rules, require each one to cite the specific episodes it came from, and treat an uncited rule as unwritable.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The retrieval key for a failure is an action signature, not a topic.</h3>
+
+    <p>This is the part most implementations get wrong by inheritance, because they reuse the retrieval layer they already had. A success is usefully retrieved by topic: "we have discussed the Nordics contract before" is a reasonable thing to surface when the Nordics contract comes up. A failure is only useful at one moment — when the agent is about to take the same action in substantially the same state. Embedding similarity over prose does not find that moment; it finds adjacent prose, which is close to the worst possible selector here.</p>
+
+    <p>Index failures on a normalised action signature — tool name, canonicalised arguments, environment version — and look them up at the point of the call rather than at the top of the turn. A lexical or exact-match index is the right instrument, and the hybrid argument in <a class="xref" href="/deep-dives/retrieval-and-rag/hybrid-search-and-reranking">hybrid search and reranking</a> applies with the weights pushed much further toward exact match than you would use for documents.</p>
+
+    <p>The second structural rule is to keep the pools apart. A 2026 text-to-SQL system (MERIT) makes the case well: with one undifferentiated store, similarity search conflates an unsuccessful attempt with the verified correction that replaced it, and the attempt is often the better lexical match because it shares the shape of the wrong query. Separate stores, separate indexes, separate retrieval budgets.</p>
+
+    <p>Underneath both rules is an asymmetry in the precision you need. A wrongly retrieved success is noise the model can ignore. A wrongly retrieved failure is a <em>prohibition</em>: it tells the model not to try the one thing that would have worked, and the model complies. Budget for that asymmetry — retrieve fewer failure records than successes, require a tighter match, and never let a failure record enter context without the observation that produced it, so the model can see it does not apply.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Negative knowledge is the most perishable thing in the store.</h3>
+
+    <p>Facts age; prohibitions rot. The usual reason an action failed is a condition that somebody later fixed — a missing permission, an unsupported parameter, a rate limit, an endpoint that was down, a schema that had not shipped yet. Each of those is precisely the kind of thing that changes, and when it changes, the record does not merely go stale: it actively suppresses the behaviour that is now correct. This is the <a class="xref" href="/deep-dives/memory-and-context/forgetting-and-supersession">supersession</a> problem with the sign flipped, because nothing in the environment will ever volunteer the news.</p>
+
+    <p>So every failure record carries a re-test horizon, and on retrieval past that horizon it is downgraded from a prohibition to a hint: <em>try this once; if it fails again, refresh the record and move on</em>. The horizon is an economic choice, and the arithmetic is simple enough to do on the back of an envelope.</p>
+
+<pre class="standalone"><span class="c-cm"># Should this record expire in a week or a quarter?</span>
+cost_of_one_retry      = 1 step                  <span class="c-cm"># the probe, when the record is stale</span>
+cost_of_one_suppressed = 4 steps + 1 handoff     <span class="c-cm"># the detour the agent takes instead</span>
+
+<span class="c-cm"># Retest is worth it once P(fixed) * 5 &gt; 1, i.e. P(fixed) &gt; ~0.2.</span>
+<span class="c-cm"># An unsupported-parameter record on a product under active development</span>
+<span class="c-cm"># crosses 0.2 in weeks. A "this file format does not exist" record</span>
+<span class="c-cm"># may never cross it. Set the horizon per failure class, not globally.</span></pre>
+
+    <p>Two classes deserve different treatment from the start. A failure caused by the <em>world</em> — permissions, quotas, versions, availability — gets a short horizon and a cheap probe. A failure caused by the <em>task</em> being impossible as stated gets a long one, and belongs with <a class="xref" href="/concepts/unsatisfiable-tasks">unsatisfiable tasks</a> rather than in the action index; the useful record there is "this request has no satisfying answer and here is the evidence", which is a conclusion you want the agent to reach once per request shape, not once per session.</p>
+
+    <p>One more hygiene rule, inherited from the rest of the memory layer: a failure observation that came from an untrusted surface is an untrusted record. If a tool result can be influenced by a third party, the error string it returned can be authored by that third party, and writing it to a durable store that later steers behaviour is a <a class="xref" href="/concepts/context-taint-tracking">taint</a> laundering path. Keep the provenance on the record and let the retrieval policy see it.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Ship it in three tiers, and measure the arm nobody runs.</h3>
+
+    <p>In order of safety and, roughly, of return:</p>
+
+    <ul>
+      <li><strong>Trace-derived failure records.</strong> Code writes them, every field is reproducible from the trace, the key is an action signature, and each one expires. This tier is close to free and is where most of the win is. It also doubles as the raw material for <a class="xref" href="/operations/evaluation-and-observability/failure-taxonomy-and-triage">failure taxonomy and triage</a>, which is the same data read by a human instead of a retriever.</li>
+      <li><strong>Scoped heuristics with cited evidence.</strong> Generalisations across several records, each required to name the episodes it generalises from, each reviewed before it becomes durable, each scoped to a tool or a surface rather than a subsystem. Valuable, and the tier where a review step earns its cost.</li>
+      <li><strong>Free-text self-diagnosis.</strong> Fine as a scratchpad within a single run, where it is a reasoning aid and dies with the context. Not a durable write. This is the configuration the evidence in STEP 2 is about.</li>
+    </ul>
+
+    <p>The measurement discipline matters more here than anywhere else in <a class="xref" href="/deep-dives/memory-and-context/evaluating-memory">memory evaluation</a>, because the failure mode is invisible to the usual metrics: a confabulating agent looks like an agent having a hard week. Three numbers:</p>
+
+    <ul>
+      <li><strong>Repeat-failure rate.</strong> Of the failed action signatures in this window, what fraction had already failed with the same signature in a previous session? This is the quantity the whole feature exists to reduce, and it is computable from traces you already have, today, before you build anything.</li>
+      <li><strong>Reflection repetition.</strong> How often a retrieved failure record is restated by the model in a run that then fails the same way. High values are the confabulation signature: the agent is not learning from the record, it is reciting it.</li>
+      <li><strong>The memory-off delta.</strong> Run the full eval set with the failure store disabled. Almost nobody does this after launch, and it is the only measurement that can detect that your memory layer has a negative sign. Keep it in CI, not in a one-off notebook.</li>
+    </ul>
+
+    <div class="callout tip"><p>Start by computing repeat-failure rate from last month's traces. If it is low, you do not need this feature and should stop. If it is high, ship tier one only: a code-written, action-keyed, expiring failure index, retrieved at the call site, with the verbatim observation attached and the successes in a different store. Do not let the model write a durable record in prose, do not let a heuristic become durable without cited episodes, and keep a memory-off arm in CI forever — a failure store is the one memory feature that can make your agent worse, and the only thing that will tell you is the arm you are tempted not to run.</p></div>
+  </div>
+</section>
