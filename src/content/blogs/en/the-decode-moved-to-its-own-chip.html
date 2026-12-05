@@ -1,0 +1,115 @@
+<p class="lede">AWS has split one inference request across two different chips — a Trainium3 for the prompt, a new SRAM-resident Trainium3SR for token generation — and reports its Ergo Turbo configuration at 2,200 output tokens per second against about 400 on Trainium3 alone. Agent loops are the workload that benefits most from that, and the workload where the benefit shrinks fastest: run the arithmetic on one step and a 5.5x faster model buys about 1.9x, because the guardrail, the tool call and your orchestrator did not get faster. The optimisation that was "emit fewer tokens" becomes "take fewer turns".</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Announced at re:Invent on 1 December 2026. Every figure below is Amazon's own or from secondary coverage of Amazon's own, and the comparisons are against Amazon's hardware running Amazon's model — read them as a direction of travel rather than a benchmark.</p>
+  <table>
+    <thead>
+      <tr><th>What shipped</th><th>Reported</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Trainium3SR — a decode-dedicated accelerator holding weights in on-chip SRAM</td><td>paired with Trainium3 for prefill</td><td>Limited preview</td></tr>
+      <tr><td>Amazon Ergo — open-weight mixture-of-experts model</td><td>1.1T total / 55B active per token</td><td>Weights on Hugging Face</td></tr>
+      <tr><td>Ergo output speed on Trainium3-backed Bedrock</td><td>&gt;400 tok/s</td><td>Generally available</td></tr>
+      <tr><td>Ergo Turbo output speed with Trainium3SR</td><td>2,200 tok/s</td><td>Preview per Amazon; coverage varies</td></tr>
+      <tr><td>Bedrock price for standard Ergo</td><td>$1/M in, $3/M out</td><td>Reported; verify on the pricing page</td></tr>
+    </tbody>
+  </table>
+  <p>Two things to hold loosely. The licence is reported as open-weight but not fully open-source, which is a distinction that matters if you intend to redistribute or fine-tune commercially — see <a href="/concepts/open-weight-licences">open-weight licences</a>. And the hardware disclosure is thin: per-chip SRAM capacity, chips per system, process node, power draw and the price of the SR instances are all absent, which is the usual shape of a limited-preview announcement and the reason nobody outside Amazon can yet price the 2,200.</p>
+</section>
+
+<section>
+  <h2>What the split actually is</h2>
+  <figure>
+    <img src="/blogs/the-decode-moved-to-its-own-chip/arch-split-prefill-decode.svg" alt="An agent step sends a cached prefix plus one new observation to a Trainium3 chip for prefill with weights in HBM, and to a Trainium3SR chip for decode with weights in on-chip SRAM, before returning to a tool call and an inline guardrail check." width="900" height="500" loading="lazy" />
+    <figcaption>Prefill reads a long prompt once; decode reads every weight for every token. Only the second one is memory-bandwidth-starved.</figcaption>
+  </figure>
+  <h3>Two phases with opposite bottlenecks</h3>
+  <p>An inference request has a prefill phase that processes the whole prompt in parallel and a decode phase that emits one token at a time, and they are limited by different things — the subject of <a href="/concepts/prefill-and-decode">prefill and decode</a>. Prefill is compute-bound: lots of arithmetic over a big batch of positions at once. Decode is memory-bound: for each single token, the accelerator must stream the model's weights past the compute units, and the compute units spend most of their time waiting. That is why decode speed tracks memory bandwidth far more closely than it tracks FLOPS.</p>
+  <p>SRAM is the response to that. On-chip static RAM has bandwidth that high-bandwidth memory cannot approach; what it does not have is capacity, which is why this is an architectural choice rather than a free upgrade — a model has to fit across the SRAM of however many chips you are willing to dedicate to it. Running prefill on a conventional HBM part and decode on an SRAM part is a disaggregated serving design, and the idea is not new; Cerebras and Groq have sold fast-decode inference on wafer-scale and SRAM-heavy designs for years. What is new is a hyperscaler bringing it in-house and pairing it with its own open-weight model.</p>
+  <h3>Why an agent step is almost all decode</h3>
+  <p>Here is the part that makes this an agent story rather than a chip story. On a chat turn, prefill is substantial: a long system prompt and a conversation have to be read. On an agent step the prefix is almost entirely unchanged from the previous step, so with prompt caching it is not reprocessed at all — the model reads a cache and one new tool result. The new input might be 500 tokens. The output might be 300. The step is dominated by decode in a way a chat turn is not.</p>
+  <p>That is the same property that makes <a href="/concepts/prompt-caching">prompt caching</a> such a large win for agents and makes <a href="/concepts/cache-affinity">cache affinity</a> a routing concern, and it is why a decode-specialised part lands on agent workloads harder than on anything else. It also compounds with reasoning: a model that thinks before acting emits a large number of tokens nobody reads, and those tokens are pure decode. The accounting is in <a href="/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">reasoning token accounting</a>.</p>
+  <h3>The mixture-of-experts wrinkle</h3>
+  <p>Ergo is reported as 1.1 trillion total parameters with 55 billion active per token. That ratio is what makes an SRAM decode part plausible at this size: decode has to stream the active parameters, not all of them, so the working set per token is roughly a 55B model's rather than a 1.1T model's. The total still has to live somewhere, which is one of the undisclosed details. The general trade-off — capacity you pay for, bandwidth you use — is in <a href="/concepts/mixture-of-experts">mixture of experts</a>.</p>
+</section>
+
+<section>
+  <h2>The arithmetic of one agent step</h2>
+  <figure>
+    <img src="/blogs/the-decode-moved-to-its-own-chip/data-step-latency-budget.svg" alt="Two stacked bars for a 300-token agent step: at 400 tokens per second the decode is 750 of 1,270 milliseconds; at 2,200 tokens per second it is 136 of 656 milliseconds, with the guardrail, tool round-trip and orchestration unchanged." width="900" height="400" loading="lazy" />
+    <figcaption>The model got 5.5x faster. The step got 1.9x faster. The difference is everything that is not the model.</figcaption>
+  </figure>
+  <h3>5.5x on the model, 1.9x on the step</h3>
+  <p>Take one agent step that emits 300 output tokens. At 400 tok/s the decode is 750 ms; at 2,200 tok/s it is 136 ms. Those two numbers follow directly from the reported throughputs. Now add the rest of the step, which does not change: an inline guardrail check on the way out, a tool round-trip, and your own orchestration and network overhead. Put 180 ms, 250 ms and 90 ms against those — stated assumptions, not measurements, and your numbers will differ — and the step goes from 1,270 ms to 656 ms. A 5.5x improvement in the component becomes 1.9x in the thing the user waits for.</p>
+  <p>This is Amdahl's law doing what it always does, and the only reason it is worth saying out loud is that the headline number is a component number and the number on your dashboard is not. If you want to know what you would actually get, the measurement discipline is the one in <a href="/operations/evaluation-and-observability/measuring-agent-latency">measuring agent latency</a>: instrument the step, not the model call, and look at the p95 rather than the mean, because the tail is where the tool timeouts live.</p>
+  <h3>The guardrail becomes the largest controllable item</h3>
+  <p>Look at the second bar and notice which segment is now biggest after the tool call. We have argued separately in <a href="/operations/economics-roi/cost-of-guardrails">the cost of your guardrails</a> that in dollars a safety classifier is a low single-digit percentage of an agent bill, while in milliseconds it is often the largest item you can actually control. At 400 tok/s that claim was a useful corrective. At 2,200 tok/s it stops being a corrective and becomes the design constraint: an inline classifier metered per thousand characters on both sides of every call, with no cache discount for re-reading the same prefix, is now a larger share of the step than generating the response.</p>
+  <p>The honest consequences are unglamorous. Run the output-side classifier concurrently with streaming rather than after it, where your risk tolerance allows. Collapse two classifiers into one. Move policy checks that do not need the model's output to the input side, where they overlap with prefill. And be explicit that some checks are worth their latency — a fast agent that approves the wrong payment faster is not an improvement.</p>
+  <h3>What gets cheaper in time but not in money</h3>
+  <p>One thing worth separating: throughput and price are different levers, and this announcement moves one of them. Reported Bedrock pricing for standard Ergo is per-token and the Turbo configuration's price is not public, so for now a faster decode buys latency rather than cost per task. The two can even diverge — dedicated hardware is usually priced at a premium, and <a href="/operations/economics-roi/pricing-latency">pricing latency</a> is a real product category. If your constraint is the bill rather than the clock, the levers in <a href="/operations/economics-roi/fewer-tokens-vs-cheaper-tokens">fewer tokens vs cheaper tokens</a> and <a href="/deep-dives/architectures-and-patterns/context-caching-economics">context caching economics</a> are unaffected by any of this.</p>
+</section>
+
+<section>
+  <h2>What this changes about how you optimise</h2>
+  <figure>
+    <img src="/blogs/the-decode-moved-to-its-own-chip/compare-what-the-split-buys.svg" alt="Three columns: what decode-dedicated silicon buys — token generation, single-sequence speed, long outputs, reasoning tokens; what it ignores — tool round-trips, network hops, serialized steps, already-cached prefill; and what it exposes — inline guardrails, rate limits, human approval waits, your orchestrator." width="900" height="300" loading="lazy" />
+    <figcaption>The middle and right columns are where an agent step actually spends its time once decode is cheap.</figcaption>
+  </figure>
+  <h3>Round-trips, not tokens</h3>
+  <p>When decode dominates the step, the right instinct is to emit less: terser reasoning, shorter outputs, tighter formats. When decode is a sixth of the step, that instinct stops paying and a different one starts. Every serialised turn now costs you a guardrail plus a tool round-trip plus orchestration — call it 520 ms in the arithmetic above — regardless of how little the model says. Cutting one turn out of a twelve-turn task is worth more than halving the output length of all twelve.</p>
+  <p>Concretely, the levers that get better: issuing several independent tool calls in one turn rather than discovering them one at a time (<a href="/concepts/parallel-tool-calls">parallel tool calls</a>); giving the model a coarser tool that completes a known multi-step job in one call; letting it write and run a short script instead of walking the loop; and front-loading context so it does not need a second retrieval turn.</p>
+  <h3>Thinking gets cheaper relative to acting</h3>
+  <p>If reasoning tokens are decode and decode is 5.5x faster, then test-time compute just got less expensive in wall-clock terms while tool use did not. That shifts the balance of a design decision teams make constantly: whether to let the model think harder about which tool to call, or to let it call a tool and find out. At 400 tok/s, a thousand tokens of deliberation cost 2.5 seconds and a speculative tool call cost 250 ms, so acting won easily. At 2,200 tok/s the deliberation costs 450 ms, and for any tool call with a side effect, thinking first starts to look like the cheaper probe as well as the safer one.</p>
+  <h3>And the self-hosting calculus moves the other way</h3>
+  <p>Note the direction of the lock-in. The fast configuration is a model tuned for a specific vendor's accelerator, served on that vendor's accelerator, in limited preview. The weights being downloadable does not give you the 2,200 — that number is a property of the pairing, and reproducing it requires the SR hardware. Teams whose reason for running open weights is portability should read this announcement as evidence that the interesting performance is moving into hardware-model pairs rather than into weights, which is a real consideration for <a href="/operations/agentops/self-hosted-inference-for-agents">self-hosted inference for agents</a>.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>Your constraint</th><th>Decode-dedicated serving helps</th><th>It does not help</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Interactive agent, user waiting</td><td>Yes, up to the share of the step decode occupies</td><td>If tools and guardrails are most of the step already</td></tr>
+      <tr><td>Voice or realtime loop</td><td>Strongly — first-token and token-rate are the product</td><td>Network and turn-detection latency are untouched</td></tr>
+      <tr><td>Long-output generation or heavy reasoning</td><td>Strongly — this is the pure-decode case</td><td>—</td></tr>
+      <tr><td>Batch or offline agent runs</td><td>Rarely; throughput per dollar is the metric, not per sequence</td><td>Conventional batching is usually cheaper</td></tr>
+      <tr><td>Cost per completed task</td><td>Only if priced competitively, which is not yet public</td><td>Caching, context discipline and routing still dominate</td></tr>
+      <tr><td>Portability across providers</td><td>No — the gain lives in the hardware-model pairing</td><td>Open weights alone do not carry it</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Is 2,200 tokens per second real?</h3>
+  <p>It is Amazon's reported figure for its own model in a limited-preview configuration pairing Trainium3 with Trainium3SR, and coverage differs on exactly how available that configuration is. No independent benchmark existed at the time of writing, and the per-chip specifications needed to sanity-check it have not been disclosed. Treat it as a vendor claim about a direction, which is still informative.</p>
+  <h3>Why would you put weights in SRAM instead of HBM?</h3>
+  <p>Because decode is memory-bandwidth-bound: every emitted token requires streaming the active weights past the compute units. On-chip SRAM has far more bandwidth than HBM and far less capacity, so the design trades the ability to hold a large model on one chip for the ability to emit tokens quickly. A sparse mixture-of-experts model, where only a fraction of parameters are active per token, is what makes the trade viable at trillion-parameter scale.</p>
+  <h3>Will this make my agent 5.5x faster?</h3>
+  <p>No. It makes the decode portion of each step faster, and on a typical agent step with an inline guardrail and a tool call that works out closer to 2x end to end. Instrument your own step before assuming anything; the distribution of time across decode, tools and policy checks varies enormously between agents.</p>
+  <h3>Does prompt caching still matter if decode is this fast?</h3>
+  <p>More than ever for cost, and still for latency. Caching addresses the prefill side and the input bill, which a faster decode does not touch at all — an agent re-sends its whole transcript every step, so input volume usually dominates the invoice even when output dominates the clock.</p>
+  <h3>Should we switch to Ergo because the weights are open?</h3>
+  <p>Evaluate it on your own tasks like any other model, and read the licence before you plan around it, since it is reported as open-weight rather than fully open-source. Be clear-eyed that downloading the weights does not give you the headline speed, which is a property of the hardware pairing rather than of the model.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/concepts/prefill-and-decode">Prefill and decode</a> — the two phases, and why they are limited by different resources.</li>
+    <li><a href="/concepts/prompt-caching">Prompt caching</a> — why an agent's prefix is the single most cacheable thing in the stack.</li>
+    <li><a href="/operations/economics-roi/cost-of-guardrails">The cost of your guardrails</a> — small in dollars, often the largest controllable item in milliseconds.</li>
+    <li><a href="/operations/evaluation-and-observability/measuring-agent-latency">Measuring agent latency</a> — instrumenting the step rather than the model call.</li>
+    <li><a href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV cache budgeting for agent loops</a> — the other memory constraint that decides what you can serve.</li>
+    <li><a href="/operations/agentops/self-hosted-inference-for-agents">Self-hosted inference for agents</a> — what portability actually buys when performance lives in a hardware pairing.</li>
+  </ul>
+  <h3>Sources:</h3>
+  <ul>
+    <li><a href="https://aws.amazon.com/blogs/aws/">AWS News Blog</a> — the re:Invent 2026 announcement posts for Trainium3SR and Ergo.</li>
+    <li><a href="https://arxiv.org/abs/2609.27085">Crossflow: Prefill-Decode Elasticity for Agentic LLM Serving</a> — the research framing of prefill/decode disaggregation for agent workloads.</li>
+  </ul>
+</section>
