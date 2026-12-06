@@ -1,0 +1,84 @@
+<section class="phase">
+  <div class="phase-num">O40</div>
+  <div class="week">运维 · 智能体运维：部署与运营</div>
+  <h2>毒任务：永不收敛的重试，以及它该待的那个队列。</h2>
+  <p class="goal">指数退避之所以有效，是因为下一次尝试遇到的是一个不同的世界；而智能体的下一次尝试遇到的是同一个模型、同一段提示词、同一批工具，于是它以同样的方式失败，并为此再收你一次钱。大多数智能体部署缺的那一个队列，正是承认这件事的那一个：一条按任务而非按尝试建键的死信路径，它拒绝在任何输入真正发生变化之前重跑任何东西。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>智能体的重试是相关的，而这正是你继承来的那套模式失效的原因</h3>
+    <p>普通服务的重试依赖一个没人明说的假设：失败在各次尝试之间大致独立。连接被重置、主节点重新选举、磁盘满了——等一秒，条件就挪动了。退避之所以收敛，是因为第 <em>n</em> 次尝试成功的概率与第 <em>n&minus;1</em> 次近乎独立。</p>
+    <p>智能体从根上打破了这个假设。对一段未改动的提示词做贪心解码，近似于一个确定性函数；而即使温度高于零，失效模式也会聚集：误读了某个含糊字段的模型会再误读一次，对这个输入无法表达出合法调用的工具 schema 仍然无法表达，按钮挪了位的页面仍然挪着位。第二次尝试不是从一个宽分布里重新抽样——它是一次近乎重放。</p>
+    <ul>
+      <li><strong>传输失败是独立的。</strong>模型端点返回的 502、工具超时、沙箱启动失败。这些要重试；退避是正确的，而且会收敛。</li>
+      <li><strong>任务失败是相关的。</strong>指令含糊、所需记录不存在、权限从未被授予、schema 无法表达这次调用。重试这些，你买到的是按全价结算的同一次失败。</li>
+      <li><strong>这两类在循环顶层看起来一模一样。</strong>二者都表现为「这次运行没有抵达终态成功」。通用重试包装器里没有任何东西能区分它们——这就是为什么默认行为是在第二类上烧预算。</li>
+    </ul>
+    <div class="callout warn"><p>这笔成本不是线性的，因为被重试的是一整条轨迹。一道 20 步的任务在第 18 步死掉，每次尝试都要把第 1 到 17 步重付一遍，而这些步骤带着<a class="xref" href="/zh/concepts/agent-cost-control">成本控制</a>所描述的那种二次增长的上下文。对一道永远不会成功的任务尝试五次，浪费的不是五个单位；是五整条轨迹，而其中最深的那几条最贵。</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>在边界上做分类，并给智能体一个说「永远不行」的办法</h3>
+    <p>分类必须发生在信息所在的地方，而那不是重试包装器里。有两个来源供给它，而你两个都需要。</p>
+    <p>第一个是工具层，它本来就知道超时和 404 的区别。让每个工具返回一个明确属于其中之一的失败，别再把它们规整成同一个错误字符串——那次规整正是毁掉信号的动作。</p>
+    <p>第二个是智能体自己。一个没有办法汇报「这道任务做不了」的循环，只有一种结束方式：耗尽。像你给它一个成功动作那样，给它一个终态失败动作，<a class="xref" href="/zh/concepts/unsatisfiable-tasks">不可满足的任务</a>就不再消耗步数预算了。</p>
+<pre class="standalone"><span class="c-cm"># The retry decision is a property of the failure, not of the count</span>
+<span class="c-kw">def</span> <span class="c-fn">disposition</span>(failure, attempts):
+    <span class="c-kw">if</span> failure.kind == <span class="c-st">"transport"</span>:      <span class="c-cm"># independent across attempts</span>
+        <span class="c-kw">return</span> RETRY <span class="c-kw">if</span> attempts &lt; <span class="c-st">3</span> <span class="c-kw">else</span> DEAD_LETTER
+    <span class="c-kw">if</span> failure.kind <span class="c-kw">in</span> (<span class="c-st">"unsatisfiable"</span>, <span class="c-st">"forbidden"</span>, <span class="c-st">"schema"</span>):
+        <span class="c-kw">return</span> DEAD_LETTER           <span class="c-cm"># correlated: never retry as-is</span>
+    <span class="c-kw">return</span> DEAD_LETTER <span class="c-kw">if</span> attempts &gt;= <span class="c-st">2</span> <span class="c-kw">else</span> RETRY_ONCE_CHANGED</pre>
+    <p>请注意相关分支上的上限：零。不是「三次加退避」——是零，因为第二次尝试没有任何机制能让它有所不同。另外请注意预算挂在任务上、而不是挂在步骤上：一个按步计的重试计数，会让一道 20 步的任务累积出六十次尝试，而每一个单独的计数器看着都挺合理。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>对智能体来说，一条死信记录必须带上什么</h3>
+    <p>传统死信队列存下失败的那条消息，因为消息就是全部输入。而智能体的输入是一条轨迹，一条只存下原始任务描述的记录，把所有让失败可被诊断的东西都丢掉了——死信队列就是这样变成只写的。</p>
+    <ul>
+      <li><strong>渲染后的请求，而不是模板。</strong>按实际发送的完全展开的提示词、按实际发送的工具 schema，以及解析后的模型快照。非确定性意味着你事后无法重新生成这些；见<a class="xref" href="/zh/concepts/reproducibility-and-determinism">可复现性与非确定性</a>。</li>
+      <li><strong>每一次工具调用及其参数与结果。</strong>这是让「把环境钉住再重放」成为可能的东西，它把模型对这次失败的贡献与环境的贡献分开。</li>
+      <li><strong>分类，以及它死在第几步。</strong>没有步骤序号，你无法区分一道从未开始的任务和一道离做完只差一个动作的任务，而这两者该路由给不同的人。</li>
+      <li><strong>已经提交的副作用。</strong>最重要、也最常缺失的那个字段。一道执行了一半的任务留下了写入，而接手它的人需要知道留下了哪些——这正是<a class="xref" href="/zh/operations/agentops/idempotency-and-retries">幂等与重试</a>所构建的那本账，只不过从另一头读。</li>
+    </ul>
+    <p>为体量做预算。这些记录很大——一条带工具结果的完整轨迹可以达到几百 KB——所以请套用你对链路追踪已有的保留与采样纪律，但对死信按 100% 采样。它们是你手上最稀有、信息量最大的记录，而一条被你丢掉的死信，是一次你将在没有上下文的情况下再次遇到的事故。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>重新投递要求一个变化了的条件，而不是一个变化了的时钟</h3>
+    <p>模型升级或修完一个 bug 之后，运维上的诱惑是把整个死信队列重新投递一遍。这么做你会在规模上重新发现原来那个问题，因为其中多数任务仍然不可满足，而你刚刚对着你的生产配额发起了一次保证失败的<a class="xref" href="/zh/operations/agentops/bulk-and-backfill-runs">批量运行</a>。</p>
+    <p>把那个变化了的条件显式化，并记录在这次重新投递上，让队列按原因而不是按年龄被排空：</p>
+    <ul>
+      <li><strong>新的模型或提示词版本</strong>——只重投那些模型有可能修好的分类：含糊、误读、规划。永远不要重投权限类与「不存在」类的失败；没有哪次模型升级能造出一条缺失的记录。</li>
+      <li><strong>修好的工具或放宽的 schema</strong>——只重投那些死信记录点名了该工具的任务。有记录，这是一次查询；没有记录，这是一次猜测。</li>
+      <li><strong>世界变了</strong>——那条记录现在存在了、权限被授予了。这是量大、乏味、而且真正可重试的一类，通常由那个把事情修好的人一道一道地解决。</li>
+      <li><strong>什么都没变</strong>——不要重投。让任务过期，并带着理由关掉它。一个在队列里躺了半年、被周期性反复尝试的条目，是一笔没有成功路径的周期性账单。</li>
+    </ul>
+    <div class="callout"><p>一个算过的案例。一个单据处理智能体一夜之间把一万张发票里的 400 张打成死信：180 条 schema 失败（一个工具无法表达的币种字段）、150 条不可满足（被引用的采购订单不存在）、70 条传输失败。在模型升级后把这 400 条全部重投，要花掉 400 条轨迹，而清掉的是本来也会清掉的那 70 条。按原因重投，则在 schema 修复上线后清掉 180 条、把 150 条作为数据问题路由给采购团队，并且在其余部分上一个 token 都不花。</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>度量毒任务率，因为它是一个产品信号</h3>
+    <p>重试次数是一个运维指标，而且是个很差的指标——它因好理由和坏理由都会上升。真正重要的数字，是那些抵达了「没有模型能修好的终态非成功」的任务所占的比例，而它该和成功率上同一块看板，因为它是同一个分数的另一半。</p>
+    <ul>
+      <li><strong>按原因拆的毒任务率。</strong>schema 失败在爬升，意味着一套不再贴合这份工作的工具界面。不可满足率在爬升，通常意味着上游的数据问题、而不是智能体问题——上一个更好的模型并不会让它动。</li>
+      <li><strong>死亡深度。</strong>死得晚的任务很贵，而且通常表明缺了一道前置条件检查；在第 1 步加一道便宜的闸门，就能把 20 步的烧钱变成一条立即产生的死信。</li>
+      <li><strong>到人的时间。</strong>死信队列是<a class="xref" href="/zh/playbooks/agent-ux-and-human-interaction/review-queues-for-agent-output">评审队列</a>的一个输入。如果没人排空它，你建的不是安全网、而是垃圾填埋场——而积压会变成一个「智能体比实际表现更好」的论据，因为那些失败已经离开了成功率的分母。</li>
+    </ul>
+    <p>对构成告警，而不是对总量告警。毒任务率稳定在 3%，是一个有已知边界的系统；毒任务率稳定在 3%、但其原因在上周二从传输转成了 schema，则是一次被头条数字完全掩盖的退步。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>该怎么做</h3>
+    <p>整个纠正动作很小，而且基本上只是把计数器放到正确的位置。重试属于那些在各次尝试之间独立的失败；其余的一切都属于一个末端有人的队列。</p>
+    <div class="callout tip">
+      <p>按顺序做这四件事。让每个工具区分传输失败与任务失败，别再把两者压成同一个错误字符串。给智能体一个显式的终态失败动作，好让一道不可能的任务只花一步、而不是花掉整个预算。把重试计数器从步骤挪到任务，并把相关类失败的上限设为零。然后写好死信记录：渲染后的提示词、各次工具调用、死亡步骤，以及已提交的副作用——并且只按点名的原因重新投递，永远不按年龄。在队列有人按排期排空它之前，请把里面的每一道任务都当成一张针对你成功率的未结工单，而不是一道只是在排队等待的任务。</p>
+    </div>
+    <p>相关：<a class="xref" href="/zh/concepts/retry-amplification">重试放大</a>了解相关重试对下游系统做了什么，<a class="xref" href="/zh/operations/agentops/repairing-agent-side-effects">修复智能体副作用</a>了解跑了一半留下的那些写入，以及<a class="xref" href="/zh/concepts/planning-and-termination">规划与终止</a>来决定一个循环究竟何时该停。</p>
+  </div>
+</section>
