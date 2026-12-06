@@ -1,0 +1,84 @@
+<section class="phase">
+  <div class="phase-num">O40</div>
+  <div class="week">Operation · AgentOps: Deploy &amp; Operate</div>
+  <h2>Poison tasks: the retry that never converges, and the queue it belongs in.</h2>
+  <p class="goal">Exponential backoff works because the next attempt meets a different world; an agent's next attempt meets the same model, the same prompt and the same tools, so it fails the same way and bills you again for the privilege. The one queue most agent deployments are missing is the one that admits this: a dead-letter path keyed on the task rather than the attempt, which refuses to re-run anything until some input has actually changed.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Agent retries are correlated, which is what breaks the pattern you inherited</h3>
+    <p>Ordinary service retries rest on an assumption nobody states: failures are roughly independent across attempts. A connection reset, a leader election, a full disk — wait a second and the condition has moved. Backoff converges because the probability of success on attempt <em>n</em> is close to independent of attempt <em>n&minus;1</em>.</p>
+    <p>An agent breaks that assumption at the root. Greedy decoding on an unchanged prompt is close to a deterministic function, and even at temperature above zero the failure modes cluster: the model that misread an ambiguous field will misread it again, the tool schema that admits no valid call for this input still admits none, the page whose button moved is still moved. The second attempt is not a fresh sample from a wide distribution — it is a near-replay.</p>
+    <ul>
+      <li><strong>Transport failures are independent.</strong> A 502 from the model endpoint, a tool timeout, a sandbox that failed to start. Retry these; backoff is correct and converges.</li>
+      <li><strong>Task failures are correlated.</strong> The instruction is ambiguous, the required record does not exist, the permission was never granted, the schema cannot express the call. Retry these and you buy the identical failure at full price.</li>
+      <li><strong>The two look the same at the top of the loop.</strong> Both surface as "the run did not reach a terminal success". Nothing in a generic retry wrapper distinguishes them, which is why the default behaviour is to burn budget on the second class.</li>
+    </ul>
+    <div class="callout warn"><p>The cost is not linear, because the thing being retried is a whole trajectory. A 20-step task that dies at step 18 re-pays steps 1 through 17 on every attempt, and those steps carry the quadratic context growth that <a class="xref" href="/concepts/agent-cost-control">cost control</a> describes. Five attempts at a task that will never succeed is not five units of waste; it is five full trajectories, and the deepest ones are the most expensive.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Classify at the boundary, and give the agent a way to say "never"</h3>
+    <p>The classification has to happen where the information is, which is not in the retry wrapper. Two sources feed it, and you need both.</p>
+    <p>The first is the tool layer, which already knows the difference between a timeout and a 404. Make every tool return a failure that is explicitly one or the other, and stop normalising them into a single error string — the normalisation is what destroys the signal.</p>
+    <p>The second is the agent itself. A loop with no way to report "this task cannot be done" has only one way to end: exhaustion. Give it a terminal failure action, in the same way you give it a success action, and the <a class="xref" href="/concepts/unsatisfiable-tasks">unsatisfiable task</a> stops consuming the step budget.</p>
+<pre class="standalone"><span class="c-cm"># The retry decision is a property of the failure, not of the count</span>
+<span class="c-kw">def</span> <span class="c-fn">disposition</span>(failure, attempts):
+    <span class="c-kw">if</span> failure.kind == <span class="c-st">"transport"</span>:      <span class="c-cm"># independent across attempts</span>
+        <span class="c-kw">return</span> RETRY <span class="c-kw">if</span> attempts &lt; <span class="c-st">3</span> <span class="c-kw">else</span> DEAD_LETTER
+    <span class="c-kw">if</span> failure.kind <span class="c-kw">in</span> (<span class="c-st">"unsatisfiable"</span>, <span class="c-st">"forbidden"</span>, <span class="c-st">"schema"</span>):
+        <span class="c-kw">return</span> DEAD_LETTER           <span class="c-cm"># correlated: never retry as-is</span>
+    <span class="c-kw">return</span> DEAD_LETTER <span class="c-kw">if</span> attempts &gt;= <span class="c-st">2</span> <span class="c-kw">else</span> RETRY_ONCE_CHANGED</pre>
+    <p>Note the cap on the correlated branch: zero. Not three with backoff — zero, because the second attempt has no mechanism by which to differ. And note the budget lives on the task, not on the step: a per-step retry count lets a 20-step task accumulate sixty attempts while every individual counter looks reasonable.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>What a dead-letter record has to carry for an agent</h3>
+    <p>A conventional dead-letter queue stores the message that failed, because the message is the whole input. An agent's input is a trajectory, and a record that stores only the original task description throws away everything that made the failure diagnosable — which is how dead-letter queues become write-only.</p>
+    <ul>
+      <li><strong>The rendered request, not the template.</strong> The fully-expanded prompt as sent, the tool schemas as sent, and the resolved model snapshot. Nondeterminism means you cannot regenerate these later; see <a class="xref" href="/concepts/reproducibility-and-determinism">reproducibility and nondeterminism</a>.</li>
+      <li><strong>Every tool call with its arguments and its result.</strong> This is what makes a replay possible with the environment pinned, which separates the model's contribution to the failure from the environment's.</li>
+      <li><strong>The classification and the step it died at.</strong> Without the step index you cannot tell a task that never started from one that died one action short of done, and those route to different humans.</li>
+      <li><strong>The side effects already committed.</strong> The most important field and the one most often missing. A task that half-executed left writes behind, and the human picking it up needs to know which — this is the ledger that <a class="xref" href="/operations/agentops/idempotency-and-retries">idempotency and retries</a> builds, read from the other end.</li>
+    </ul>
+    <p>Budget for the volume. These records are large — a full trajectory with tool results can run to hundreds of kilobytes — so apply the retention and sampling discipline you already apply to traces, but sample dead letters at 100%. They are the rarest and most informative records you have, and a dead letter you dropped is an incident you will meet again without context.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Re-drive requires a changed condition, not a changed clock</h3>
+    <p>The operational temptation after a model upgrade or a bug fix is to re-drive the whole dead-letter queue. Do it and you rediscover the original problem at scale, because most of those tasks are still unsatisfiable and you have just launched a <a class="xref" href="/operations/agentops/bulk-and-backfill-runs">bulk run</a> of guaranteed failures against your production quota.</p>
+    <p>Make the changed condition explicit and record it on the re-drive, so that the queue is drained by cause rather than by age:</p>
+    <ul>
+      <li><strong>A new model or prompt version</strong> — re-drive only the classifications a model could plausibly fix: ambiguity, misreading, planning. Never the permission and existence failures; no model upgrade creates a missing record.</li>
+      <li><strong>A fixed tool or widened schema</strong> — re-drive only the tasks whose dead-letter record names that tool. The record makes this a query; without it, it is a guess.</li>
+      <li><strong>A changed world</strong> — the record now exists, the permission was granted. This is the large, boring, genuinely retryable class, and it is usually resolved by the human who fixed the thing, one task at a time.</li>
+      <li><strong>Nothing changed</strong> — do not re-drive. Expire the task and close it with a reason. An entry that sits in the queue for six months being periodically re-attempted is a recurring bill with no path to success.</li>
+    </ul>
+    <div class="callout"><p>A worked case. A document-processing agent dead-letters 400 of 10,000 invoices overnight: 180 schema failures (a currency field the tool could not express), 150 unsatisfiable (the referenced PO does not exist), 70 transport. Re-driving all 400 after a model upgrade costs 400 trajectories and clears the 70 that would have cleared anyway. Re-driving by cause clears 180 after the schema fix lands, routes 150 to the purchasing team as a data problem, and never spends a token on the rest.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Measure the poison rate, because it is a product signal</h3>
+    <p>Retry count is an operational metric and a poor one — it rises for both good and bad reasons. The number that matters is the share of tasks that reach a terminal non-success no model will fix, and it belongs on the same dashboard as success rate because it is the other half of the same fraction.</p>
+    <ul>
+      <li><strong>Poison rate by cause.</strong> Climbing schema failures mean a tool surface that no longer fits the work. Climbing unsatisfiable rates usually mean an upstream data problem, not an agent problem — and shipping a better model will not move it.</li>
+      <li><strong>Depth at death.</strong> Tasks dying late are expensive and usually indicate a missing precondition check; a cheap gate at step 1 converts a 20-step burn into an immediate dead letter.</li>
+      <li><strong>Time to human.</strong> The dead-letter queue is an input to a <a class="xref" href="/playbooks/agent-ux-and-human-interaction/review-queues-for-agent-output">review queue</a>. If nobody drains it, you have not built a safety net, you have built a landfill — and the backlog becomes an argument that the agent works better than it does, because the failures left the success denominator.</li>
+    </ul>
+    <p>Alert on the composition, not the total. A poison rate steady at 3% is a system with a known edge; a poison rate steady at 3% whose causes shifted from transport to schema last Tuesday is a regression that the headline number completely hides.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What to do</h3>
+    <p>The whole correction is small, and it is mostly a matter of putting the counter in the right place. Retries belong to failures that are independent across attempts; everything else belongs in a queue with a human at the end of it.</p>
+    <div class="callout tip">
+      <p>Do these four, in order. Make every tool distinguish a transport failure from a task failure and stop collapsing both into one error string. Give the agent an explicit terminal-failure action so an impossible task costs one step instead of the whole budget. Move the retry counter from the step to the task and set the correlated-failure cap to zero. Then write the dead-letter record with the rendered prompt, the tool calls, the death step and the committed side effects — and re-drive it only by named cause, never by age. Until the queue has somebody draining it on a schedule, treat every task in it as an open ticket against your success rate, not as a task that is merely waiting.</p>
+    </div>
+    <p>Related: <a class="xref" href="/concepts/retry-amplification">retry amplification</a> for what correlated retries do to the systems downstream, <a class="xref" href="/operations/agentops/repairing-agent-side-effects">repairing agent side effects</a> for the writes a half-run left behind, and <a class="xref" href="/concepts/planning-and-termination">planning and termination</a> for deciding when a loop should stop at all.</p>
+  </div>
+</section>
