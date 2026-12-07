@@ -1,0 +1,126 @@
+<section class="phase">
+  <div class="phase-num">E29</div>
+  <div class="week">Operation &middot; Evaluation &amp; Observability</div>
+  <h2>Measuring through a router: the mean holds steady while the mix moves underneath it.</h2>
+  <p class="goal">Put a gateway or a router in front of your models and every quality number you report becomes an average over a routing policy you did not record — and the dangerous property is not that the average is wrong, it is that it barely moves. Shifting a fifth of your traffic onto a fallback model that scores 21 points worse costs the headline 3.8 points, which is inside the daily noise of a 400-sample eval for about a week. The mix, unlike the mean, is observable at n=1. Log the model that served, alert on the share, and stop reporting a pooled pass rate you cannot decompose.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Four things can change which model answered, and only one of them is in your code.</h3>
+
+    <p>"Which model served this request" feels like a constant. In a production agent stack it is a runtime variable with at least four independent writers, and most teams instrument none of them.</p>
+
+    <ul>
+      <li><strong>Your own router.</strong> A deliberate cascade or difficulty-based route, the subject of <a class="xref" href="/concepts/model-routing">model routing</a>. This one you chose, and it is usually the only one with a config file you can read.</li>
+      <li><strong>The gateway's fallback.</strong> Every <a class="xref" href="/concepts/ai-gateways">AI gateway</a> ships retry-and-fallback: on a 429 or a 5xx, the next provider or model in the list answers instead. This fires most often exactly when something else is going wrong, which is when you are least likely to be reading dashboards carefully.</li>
+      <li><strong>The provider's own substitution.</strong> A model alias that resolves to a new snapshot, a capacity-driven fallback inside a managed runtime, a deprecated id that silently maps forward. This is the <a class="xref" href="/operations/agentops/unpinned-vendor-defaults">unpinned vendor default</a> problem applied to model identity rather than to sampling parameters.</li>
+      <li><strong>The session.</strong> Long-lived agent sessions can be switched mid-run by an operator, a cost control, or a degradation policy, so a single trace can contain two models and your per-trace label is then simply false.</li>
+    </ul>
+
+    <p>Three of the four are somebody else's decision, taken at request time, for a reason that is usually not recorded anywhere you look. That is the whole problem: your evaluation layer assumes a fixed treatment, and the treatment is being assigned by a policy you do not log.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The arithmetic, because the insensitivity is the finding.</h3>
+
+    <p>Take a primary model that passes 82% of your eval suite and a fallback that passes 61% — a 21-point gap, which is a big and obvious difference between two models. Now blend them at various fallback shares.</p>
+
+<pre class="standalone"><span class="c-out">pass_primary  = 0.82      pass_fallback = 0.61
+blended(s)    = 0.82*(1-s) + 0.61*s
+
+  s = 0.02   ->  81.6%      (baseline; "2% fallback is normal")
+  s = 0.05   ->  80.9%      -0.6 pts
+  s = 0.10   ->  79.9%      -1.7 pts
+  s = 0.20   ->  77.8%      -3.8 pts
+  s = 0.50   ->  71.5%      -10.1 pts
+
+sensitivity   = pass_primary - pass_fallback = 21 pts per unit share
+              = 0.21 pts for every 1% of traffic that moves
+
+detectability at n = 400 samples/day, p ~ 0.8
+  SE(p) = sqrt(0.8*0.2/400) = 0.020  ->  2.0 pts
+  a 3.8 pt drop is 1.9 SE          ->  not significant on one day
+  traffic that must move to equal 1 SE: 2.0 / 0.21 = 9.5%</span></pre>
+
+    <p>Read the last line twice. Nearly a tenth of your production traffic can silently relocate to a materially worse model before the pooled number moves by one standard error. At 400 samples a day you need several consecutive days to call a 3.8-point drop, and by then the policy that caused it may have reverted — leaving a dip in a chart that nobody can attribute and everybody explains with a deploy.</p>
+
+    <p>Meanwhile the mix is not a statistical quantity at all. One request carries its own route decision. A single log line tells you the share changed; no amount of aggregation is required. The cheapest signal is the one most stacks throw away.</p>
+
+    <div class="callout warn">
+      <p>This is why "our quality metrics looked fine" and "users noticed immediately" coexist so often. Users do not experience the mean; a user whose request fell to the fallback experiences the fallback. A 20% share means one in five sessions is on the worse model, and no pooled average will ever represent that person.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Log the model that served, the one you asked for, and why they differ.</h3>
+
+    <p>The fix starts at the span, not at the dashboard. Three fields are the minimum, and the third is the one almost nobody has.</p>
+
+<pre class="standalone"><span class="c-cm"># minimum per-call attributes for an attributable metric</span>
+
+requested_model   what your code asked for
+served_model      what the response actually came from
+route_reason      primary | router_policy | fallback_429
+                  | fallback_5xx | fallback_timeout
+                  | alias_resolved | session_switch
+policy_version    identifier of the routing config in force
+attempt_index     0 for the first try, 1+ for retries
+
+<span class="c-cm"># and one derived field, computed once at the edge</span>
+is_substituted    served_model != requested_model</pre>
+
+    <p>Two notes on getting this right. First, take <code class="inline">served_model</code> from the provider's response payload rather than from your own request, because that is the only authority on what answered; a gateway that rewrote your model id will happily echo your intent back to you in its own logs. Second, <code class="inline">route_reason</code> must distinguish a deliberate route from a failure fallback — they have opposite meanings, one is a design decision and the other is an incident signal, and collapsing them into "routed" destroys the distinction you most need.</p>
+
+    <p>If your gateway does not expose the reason, that is itself a procurement finding worth recording against it, in the sense developed in <a class="xref" href="/blogs/litellm-vs-portkey-vs-kong-vs-agent-router">the gateway comparison</a>. In the meantime you can usually reconstruct it from <code class="inline">attempt_index</code> plus the upstream status code, which is worse than having it but far better than nothing. The general shape of this work is ordinary <a class="xref" href="/operations/evaluation-and-observability/tracing-and-observability">tracing</a>; what is specific here is that model identity belongs on the span as an <em>observed</em> value, not as a tag copied from configuration.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Alert on the share, not on the quality metric.</h3>
+
+    <p>Because the mix is observable at n=1 and the mean needs days, the monitor goes on the mix. Concretely:</p>
+
+    <ul>
+      <li><strong>Page on substitution share crossing a threshold</strong>, not on a quality regression. A jump from 2% to 15% of traffic answered by a non-requested model is actionable within minutes and needs no statistics. A quality regression alert for the same event arrives next week, if ever.</li>
+      <li><strong>Separate the two reasons.</strong> A rise in <code class="inline">router_policy</code> share is a product change; a rise in <code class="inline">fallback_*</code> share is a capacity or reliability event, and it belongs on the same alerting path as <a class="xref" href="/operations/agentops/rate-limits-and-provider-capacity">provider capacity</a>. The same number with two causes needs two alerts.</li>
+      <li><strong>Treat an alias resolution as a release.</strong> When <code class="inline">served_model</code> changes value for a stable <code class="inline">requested_model</code>, your baseline has been rewritten by somebody else. That is exactly the event <a class="xref" href="/operations/agentops/model-deprecation-and-migration">model deprecation and migration</a> plans for, and your logs are how you learn it happened on the day rather than in the changelog.</li>
+      <li><strong>Publish quality per served model, and the share alongside it.</strong> A single pooled figure with no mix beside it is not a reportable number. Two columns and a share cost nothing extra once the attribute exists.</li>
+    </ul>
+
+    <p>This inverts the usual instinct, which is to invest in better quality monitors. Better quality monitors are worth having — <a class="xref" href="/operations/evaluation-and-observability/quality-regression-detection">quality regression detection</a> is the page for that — but for this particular failure they are the slow path, and the fast path is a counter you already have the data for.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>An experiment that does not hold the mix fixed is comparing policies, not models.</h3>
+
+    <p>This is where the confound does real damage, because it corrupts a decision rather than a dashboard. Suppose you run an online experiment: arm A requests the new model, arm B requests the old one. Fallback is enabled in both, as it is in production. The new model is newer, so it is likelier to be capacity-constrained, so arm A takes more fallbacks. Arm A now contains a different mixture of models than arm B, and your measured difference is the difference between two <em>policies</em> — one of which happens to include more of the model you were trying to evaluate.</p>
+
+    <p>The direction of the bias is not even stable. A fallback to a stronger older model flatters the new one's arm; a fallback to a cheap tier penalises it. You cannot sign the error without the mix, which means you cannot interpret the result without the mix.</p>
+
+    <p>Three ways out, in order of preference:</p>
+
+    <ul>
+      <li><strong>Disable fallback inside experiment arms</strong> and let errors be errors. You lose a little traffic to failures and gain a clean treatment. Report the error rate per arm as a result rather than hiding it in a substitution.</li>
+      <li><strong>Stratify by <code class="inline">served_model</code> and report per stratum</strong>, never the pooled difference. If the strata disagree in direction, you have learned something real and the pooled number was going to mislead you.</li>
+      <li><strong>Report the mix as a primary outcome.</strong> "The new model is 4 points better when it answers, and it answered 6% less often" is the honest result, and it is also the decision-relevant one — a model you cannot reliably get is worth less than its score.</li>
+    </ul>
+
+    <p>The experimental machinery for this is in <a class="xref" href="/operations/evaluation-and-observability/online-experiments-for-agents">online experiments for agents</a>; the specific discipline is that routing is part of the treatment and must be either fixed or measured.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>The trade-off, honestly stated.</h3>
+
+    <p>Fallback is not a mistake to be removed. It is the control that converts a provider's bad ten minutes into slightly worse answers instead of an outage, and <a class="xref" href="/operations/agentops/graceful-degradation-and-fallback">graceful degradation</a> is the right default for most production paths. What is a mistake is running it unlogged, because then you have bought availability with quality and recorded only the availability.</p>
+
+    <p>The same logic runs through cost and latency. A fallback to a cheaper tier shows up as an unexplained improvement in cost per task, which nobody investigates, and a fallback to a slower provider shows up as p95 drift that <a class="xref" href="/operations/evaluation-and-observability/measuring-agent-latency">latency measurement</a> will attribute to the wrong component. One missing attribute corrupts three dashboards; <a class="xref" href="/operations/economics-roi/cost-attribution">cost attribution</a> inherits the same defect for the same reason.</p>
+
+    <div class="callout tip">
+      <p>Do this in order, and the first item is most of the value. Add <code class="inline">served_model</code> and <code class="inline">route_reason</code> to every model-call span, taking the served value from the response rather than the request. Then put one alert on substitution share with separate thresholds for policy routes and failure fallbacks — minutes of work, and it catches the event your quality metrics would take a week to notice. Then, before your next model comparison, either turn fallback off inside the arms or commit in advance to reporting per-stratum results. And stop publishing a pooled pass rate without the mix beside it: if you cannot decompose the number, you cannot act on it, and a figure that moves 3.8 points when a fifth of your traffic changes model is not measuring your model.</p>
+    </div>
+  </div>
+</section>
