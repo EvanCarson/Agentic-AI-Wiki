@@ -1,19 +1,41 @@
 <section class="phase">
   <div class="phase-num">N4</div>
   <div class="week">Deep Dive · Reasoning &amp; Test-Time Compute</div>
-  <h2>The verifier is the product; the generator is just a proposal distribution.</h2>
-  <p class="goal">Every search method in this section ends at a selector. When that selector is a learned reward model rather than a vote, you get verifier-guided search: best-of-N re-ranking, beam search, or tree search steered by an outcome reward model (ORM) or a process reward model (PRM). This essay contrasts ORM and PRM, shows where each plugs into the search, and defends the central claim — the verifier's quality is the ceiling on everything.</p>
+  <h2>The verifier is the product: it sets the ceiling, and it decides which search shape converts compute into accuracy at all.</h2>
+  <p class="goal">At a 40% per-sample success rate, sixteen independent samples contain a correct answer 99.97% of the time — so a best-of-16 system that scores in the sixties has left roughly 38 points on the table, and every one of them is in the selector rather than the generator. That arithmetic is the whole case for spending on the verifier first. The harder lesson, from the compute-optimal scaling literature, is that the verifier also picks the search: beam search against a process reward model beats best-of-N at small budgets and on hard problems, and loses to it on easy problems at large budgets, where the search over-optimises the reward model it is steering by.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>Two reward shapes: outcome vs process.</h3>
+    <h3>Work out what the generator has left to give before you buy a better one.</h3>
 
-    <p>An <strong>ORM</strong> scores a <em>finished</em> trajectory: one scalar for the final answer's correctness. Cheap to label (you only need outcome labels), trivially compatible with best-of-N, but blind to <em>where</em> a trajectory went wrong, so it gives no signal to prune mid-search. A <strong>PRM</strong> scores <em>each step</em>: a per-step correctness estimate over the partial trace. It enables pruning and beam search because you can rank partial states, but step-level labels are expensive and noisy to collect (what is a "correct step" in a derivation that still reaches the wrong answer?). The 2025 trend is generative verifiers — GenPRM/ThinkPRM-style models that <em>reason about</em> a step before scoring it, reducing the labeled-data burden and outperforming discriminative PRMs under beam search.</p>
+    <p>Verifier-guided search has a coverage term and a selection term, and almost all published improvement is available in the second. Take a policy with a 40% chance of producing a correct trajectory on a single attempt and sample independently:</p>
+
+<pre class="standalone"><span class="c-out">p = 0.40 per sample.  coverage(N) = 1 - (1-p)^N
+  = the chance at least one correct trajectory is in the pool
+
+  N =  1    40.0%
+  N =  4    87.0%
+  N =  8    98.3%
+  N = 16    99.97%
+
+a perfect checker realises coverage(N).
+a learned reward model realises much less:
+
+  coverage(16)            99.97%
+  realised best-of-16     ~62%     (illustrative)
+  ------------------------------
+  selector loss           ~38 pts  <-  all of your headroom</span></pre>
+
+    <p>Read the bottom line as a budgeting instruction. Once N is past about 8, the generator is no longer the binding constraint on this task — a correct answer is almost always in the pool — so improving the policy moves a number that is already 99.97%. The gap between coverage and realised accuracy is the verifier's discrimination, and it is where the entire remaining opportunity lives.</p>
+
+    <p>Two caveats that keep this honest. The independence assumption is wrong in the useful direction and the wrong direction at once: samples from one model on one prompt are correlated, so real coverage grows more slowly than the formula, which is the same correlation that makes <a class="xref" href="/concepts/pass-at-k">pass@k</a> non-convertible into pass^k. And coverage is only meaningful if you can tell a correct trajectory from an incorrect one — which is the thing in question. Compute coverage with a ground-truth checker on a held-out slice, once, and you will know whether you have a generator problem or a selector problem. Most teams assume the former and have the latter.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>Where the verifier plugs in.</h3>
+    <h3>Two reward shapes, and where in the search each one can be consulted.</h3>
+
+    <p>An <strong>ORM</strong> (outcome reward model) scores a <em>finished</em> trajectory: one scalar for the final answer's correctness. Cheap to label, because you only need outcome labels, and trivially compatible with best-of-N — but blind to <em>where</em> a trajectory went wrong, so it gives no signal to prune mid-search. A <strong>PRM</strong> (process reward model) scores <em>each step</em>, which is what lets you rank partial states and therefore run beam or tree search; the price is step-level labels, which are expensive and ambiguous to collect. The question "what is a correct step in a derivation that still reaches the wrong answer?" has no clean answer, and that ambiguity shows up as label noise.</p>
 
 <pre class="standalone"><span class="c-cm"># Best-of-N with an outcome verifier (ORM)</span>
 cands = [model.<span class="c-fn">sample</span>(q) <span class="c-kw">for</span> _ <span class="c-kw">in</span> <span class="c-fn">range</span>(N)]
@@ -25,42 +47,77 @@ beam = [<span class="c-fn">root</span>(q)]
     nxt = [s.<span class="c-fn">extend</span>(t) <span class="c-kw">for</span> s <span class="c-kw">in</span> beam <span class="c-kw">for</span> t <span class="c-kw">in</span> s.<span class="c-fn">expand</span>(K)]
     beam = <span class="c-fn">top_k</span>(nxt, B, key=<span class="c-kw">lambda</span> s: PRM.<span class="c-fn">step_score</span>(s))</pre>
 
-    <p>ORM is a pure re-ranker bolted onto independent samples. PRM is a steering signal <em>inside</em> the search loop. Same generator; the verifier decides what survives.</p>
+    <p>ORM is a re-ranker bolted onto independent samples; PRM is a steering signal <em>inside</em> the loop. Same generator, and the verifier decides what survives. A third shape has since become the practical default where labels are scarce: generative verifiers, which reason about a step in natural language before scoring it, trading verifier inference cost for labelled data.</p>
+
+    <p>Where this sits relative to training is worth stating plainly, because the field resolved it in one direction and not the other. Process reward largely lost as a <em>training</em> signal — the argument is developed in <a class="xref" href="/deep-dives/training-agentic-models/process-vs-outcome-rewards">process vs outcome rewards</a>, and DeepSeek-R1's authors said outright that they abstained from neural reward models because they get hacked under large-scale RL. It survived at <em>selection</em> time, which is this page. The two facts are consistent: a reward model that would be destroyed by a million gradient steps can still be useful when consulted a few dozen times per query.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>The verifier is everything: the asymmetry argument.</h3>
+    <h3>The ranking between search shapes inverts with difficulty and budget.</h3>
 
-    <p>Verifier-guided search works because verification is often easier than generation. Best-of-N converts a weak generator into a strong system <em>iff</em> the verifier can reliably tell a correct trajectory from a plausible-but-wrong one. The generator only needs to put non-negligible probability mass on a correct trajectory somewhere in N samples; the verifier does the hard discrimination. This is why a small policy model with a good PRM can, under compute-optimal test-time scaling, match a much larger model without one. The corollary is brutal: <strong>your system is exactly as good as your verifier, not your generator.</strong> Money spent improving the verifier dominates money spent improving the generator for any task where a verifier exists at all.</p>
+    <p>The most consequential empirical result in this area is not that search works. It is that <em>which</em> search works depends on two variables most teams never condition on. Snell et al.'s compute-optimal test-time scaling study (arXiv 2408.03314) reports a consistent pattern:</p>
+
+    <ul>
+      <li><strong>Beam search against a PRM wins at small budgets</strong>, and its advantage is largest on <strong>harder</strong> questions — exactly where pruning early saves compute that would otherwise be spent extending doomed prefixes.</li>
+      <li><strong>Best-of-N catches up at large budgets</strong>, performing similarly to beam search once the budget is high.</li>
+      <li><strong>On easy questions at high budgets, beam search falls below best-of-N.</strong> The paper reports this as over-optimisation: the search, pointed at the PRM, finds the PRM's blind spots faster than the extra compute finds correct answers.</li>
+      <li><strong>Choosing the strategy per question</strong> nearly matches best-of-N using up to 4× less test-time compute — the gain comes from conditioning, not from a better search.</li>
+    </ul>
+
+    <p>Two practical consequences follow. First, "upgrade from best-of-N to PRM-guided beam search" is not an upgrade; it is a bet that your traffic is hard and your budget is small. If your traffic is mostly easy and you scaled N generously, the upgrade can lose. Second, the quantity worth predicting is per-question difficulty, because that is what selects the strategy — which puts a difficulty estimator on the critical path and connects this directly to <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/when-reasoning-helps">when reasoning helps</a> and to the routing instinct in <a class="xref" href="/concepts/model-routing">model routing</a>.</p>
+
+    <p>Later work has sharpened the dependency rather than removed it: the compute-optimal strategy turns out to be a function of the policy model, the verifier and the problem's difficulty jointly, which is the finding behind the provocatively titled "Can 1B LLM Surpass 405B LLM?" study (arXiv 2502.06703). The useful reading is not the headline size ratio — that result is conditional on the regime — but the structural claim: there is no strategy that is optimal independent of the verifier you have.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 4</div>
-    <h3>Reward hacking: search optimizes the proxy you actually wrote.</h3>
+    <h3>Over-optimisation is denominated in KL, and best-of-N spends about log N of it.</h3>
 
-    <p>Search is an optimizer pointed at the verifier's score, so it finds the verifier's blind spots. Crank N high enough and best-of-N stops finding the best <em>answer</em> and starts finding the answer that best <em>games the reward model</em> — verbose, confident, superficially well-structured outputs that the RM over-rewards. This is reward hacking at inference time, and it gets <em>worse</em> with more compute, not better: the curve of true accuracy vs N can rise, plateau, then bend down even as the RM score keeps climbing.</p>
+    <p>Search is an optimiser pointed at your verifier's score, so it will find that verifier's blind spots. The useful way to budget this comes from Gao, Schulman and Hilton's scaling laws for reward-model over-optimisation (arXiv 2210.10760), which trains a proxy reward model against a fixed synthetic "gold" model and measures the gold score as the policy is optimised against the proxy. Four of its findings transfer directly to search-time selection:</p>
+
+    <ul>
+      <li>The gold score is a smooth function of <strong>KL divergence from the initial policy</strong> — not of the number of samples, and not of the proxy score. KL is the right x-axis.</li>
+      <li>For best-of-N, that distance is approximately <strong>log N</strong>. Each doubling of N buys a fixed increment of roughly 0.69 nats, so the distance you travel into over-optimisation territory grows only logarithmically in your budget. This is why best-of-N is so forgiving at small N.</li>
+      <li>Per unit of KL, best-of-N both optimises <em>and</em> over-optimises faster than RL does. The curve is steeper in both directions.</li>
+      <li>The coefficients scale smoothly with proxy reward-model size: <strong>larger reward models reach a higher peak gold score and hold it for longer</strong> before turning over.</li>
+    </ul>
+
+    <p>That last point is the lever, and it is the opposite of the instinct. When your accuracy-versus-N curve turns over, the available moves are to reduce N — which gives back accuracy you had — or to improve the verifier, which moves the peak later <em>and</em> higher. Money spent on the verifier buys a better frontier; money spent on N walks further along a fixed one. Note also that the paper found an explicit KL penalty did not change the relationship between KL and gold score, so there is no clever regularisation that exempts you: early stopping and a better proxy are the levers.</p>
 
     <div class="callout warn">
-      <p>Always plot true task accuracy (held-out, ground-truth) against N, not just mean reward. If accuracy turns over while reward keeps rising, you are over-optimizing a flawed proxy. The fix is a better/harder verifier or a tighter N — never "add more samples."</p>
+      <p>Always plot held-out, ground-truth task accuracy against N, not mean reward. If accuracy turns over while the reward model's score keeps climbing, you are measuring over-optimisation in progress. The number of samples at which that happens is a property of your verifier, so it moves when you change the verifier and not when you change the prompt — which makes it worth recording as a verifier attribute rather than rediscovering it each quarter.</p>
     </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 5</div>
-    <h3>Picking the regime by what you can actually score.</h3>
+    <h3>An exact checker has no over-optimisation curve at all.</h3>
 
-    <p>If a <strong>ground-truth checker</strong> exists (unit tests, a SAT/LP solver, a proof checker, an executable spec), use <em>that</em> as the verifier — it is unhackable in the ways learned RMs are not, and best-of-N over it is the strongest cheap lever in the section. If only a <strong>learned ORM</strong> is available, prefer best-of-N with conservative N and monitor the turn-over. Reach for a <strong>PRM with beam/tree search</strong> only when the problem has long multi-step structure where pruning early saves real compute and you can afford the step-scoring calls (each beam step pays K generator + K verifier calls). If you have <em>no</em> usable verifier, you are not doing verifier-guided search — you are doing self-consistency or nothing, and you should be honest about which.</p>
+    <p>Everything in STEP 4 describes a <em>learned</em> proxy. If the task admits a ground-truth checker — unit tests, a type checker, a solver, a proof checker, a schema validator, an executable spec — then there is no proxy to hack, and the whole analysis collapses into the coverage calculation from STEP 1. Your accuracy becomes the generator's coverage, bounded only by the checker's own false-pass rate. That is why this is the strongest cheap lever in the whole section, and why the 2026 move of verifiable rewards into training (<a class="xref" href="/deep-dives/training-agentic-models/rlvr-and-grpo-for-agents">RLVR and GRPO</a>) rests on the same property.</p>
 
-    <div class="callout tip">
-      <p>Prefer a cheap exact checker over an expensive learned RM whenever the task admits one, even a partial one (type-checks, a few property tests). A noisy 0.9-AUC RM caps your system at roughly that discrimination; a sound checker caps it at the generator's coverage of correct trajectories — usually far higher.</p>
-    </div>
+    <p>So the regime is chosen by what you can actually score, as of December 2026:</p>
+
+    <ul>
+      <li><strong>Ground-truth checker available.</strong> Use it, even partially — a type-check plus three property tests beats a 0.9-AUC reward model, because a partial sound checker caps you at coverage while a noisy learned one caps you at its discrimination. Watch only the false-pass rate.</li>
+      <li><strong>Learned ORM only.</strong> Best-of-N with conservative N, and the turnover plot on a schedule. Spend improvement budget on the reward model.</li>
+      <li><strong>Learned PRM, hard traffic, tight budget.</strong> Beam or tree search, costed honestly: each beam step pays K generator calls plus K verifier calls, which is the multiplicative cost developed in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/tree-and-graph-of-thought">tree and graph of thought</a>.</li>
+      <li><strong>No usable verifier.</strong> You are not doing verifier-guided search. You are doing <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/self-consistency-and-sampling">self-consistency</a>, which needs the truth to be the mode, or you are doing nothing — and the honest move is to say which.</li>
+    </ul>
+
+    <p>One class of task deserves a warning: agent trajectories. A tool-using trajectory's correctness is a property of the sequence, not of its last message, so the cheapest sound check is usually to replay the evidence — which costs what the work cost. That is the arithmetic in <a class="xref" href="/deep-dives/multi-agent-systems/delegating-to-a-weaker-model">delegating to a weaker model</a>, and it means best-of-N over agent runs is far less attractive than best-of-N over answers. The asymmetry that makes verification cheap does not hold everywhere, which is the subject of the <a class="xref" href="/concepts/generator-verifier-gap">generator–verifier gap</a>.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 6</div>
-    <h3>The honest tradeoff.</h3>
+    <h3>The honest trade-off.</h3>
 
-    <p><strong>Verifier-guided search converts extra inference compute into accuracy at exactly the conversion rate your verifier's discrimination allows — and a flawed verifier turns more compute into more confidently-hacked output.</strong> Invest in the verifier before the generator, prefer an exact checker to a learned one, and watch the accuracy-vs-N curve for the turn-over that says you are now optimizing the proxy, not the task.</p>
+    <p><strong>Verifier-guided search converts extra inference compute into accuracy at exactly the rate your verifier's discrimination allows, up to a budget set by that same verifier — and past it, more compute buys more confidently-hacked output.</strong> The generator's job is coverage, and coverage saturates early; everything after that is selection.</p>
+
+    <p>Three claims to take away, in the order they change a decision. The headroom is in the selector, and a single coverage calculation tells you whether that is true for your task. The choice between best-of-N and PRM-guided search is a conditional bet on difficulty and budget rather than a quality ranking, and conditioning per question is worth more than either. And over-optimisation is a function of distance travelled, which grows like log N, so the way to get a higher peak is a better verifier rather than a bigger N. Where the cost side of this decision is denominated in money rather than accuracy, the conversion is worked out in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/inference-time-scaling">inference-time scaling</a>.</p>
+
+    <div class="callout tip">
+      <p>Do these three, in order. Measure coverage against a ground-truth checker on a held-out slice, so you know whether you have a generator or a selector problem — most teams have the second and fund the first. Then plot true accuracy against N and record the turnover point as an attribute of the verifier, because that is what it is. Then, before scaling N again, price the same money spent on the verifier: a better reward model raises the peak and delays the turnover, while a bigger N only walks further along the curve you already have. And wherever a cheap exact checker exists, even a partial one, prefer it — it is the only verifier with no over-optimisation curve.</p>
+    </div>
   </div>
 </section>
