@@ -1,0 +1,160 @@
+<p class="lede">A batch job that misses its window does not arrive late — on three of the four big platforms it arrives empty, and the 50% discount you chose batch for is the same on all four. So price is not the decision. The clock is: Anthropic and OpenAI stop 24 hours after you submit, Vertex only starts its 24 hours once the job begins running after as much as 72 hours of queueing, and Bedrock will accept a timeout of up to 168 hours. Pick the platform whose clock fits your deadline, because you cannot negotiate the clock afterwards.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Four asynchronous inference APIs, all at half price, all documented as "most jobs finish much sooner". The differences that survive contact with a real pipeline are in the last two columns.</p>
+  <table>
+    <thead>
+      <tr><th>Platform</th><th>Discount</th><th>Deadline clock</th><th>At the deadline you hold</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Anthropic Message Batches</td>
+        <td>50% off input and output</td>
+        <td>24 h from batch creation, fixed</td>
+        <td>Per-request results; unfinished ones marked <code>expired</code> and not billed</td>
+      </tr>
+      <tr>
+        <td>OpenAI Batch</td>
+        <td>50% off, 24 h window</td>
+        <td>24 h window on the job, fixed</td>
+        <td>Completed work in the output file; the rest cancelled</td>
+      </tr>
+      <tr>
+        <td>Vertex AI batch prediction</td>
+        <td>50% off interactive rates</td>
+        <td>24 h <em>after the job starts running</em>; up to 72 h queued first</td>
+        <td>Completed requests, charged; incomplete ones cancelled</td>
+      </tr>
+      <tr>
+        <td>Amazon Bedrock batch inference</td>
+        <td>50% off on-demand</td>
+        <td><code>timeoutDurationInHours</code>, default 24, valid 24–168</td>
+        <td>Whatever the job wrote to S3 before timeout</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/openai-batch-vs-message-batches-vs-gemini-batch-vs-bedrock-batch/data-deadline-windows.svg" alt="Horizontal bar chart of documented worst-case hours before a batch resolves: 24 for Message Batches, 24 for OpenAI Batch, 96 for Vertex AI batch, 168 for Bedrock batch." width="900" height="400" loading="lazy" />
+    <figcaption>A seven-fold spread in the documented ceiling, on four products that charge the same discount.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>The discount is the commodity</h2>
+  <p>Start by retiring the price comparison. Anthropic's Message Batches API charges "50 percent of the standard API prices". OpenAI's Batch API is a flat 50% off with a 24-hour completion window. Gemini's Batch API is "half the standard interactive rate for the same model". Bedrock offers select models "at a 50% lower price compared to on-demand inference pricing". Four vendors, one number, and it has not moved in two years.</p>
+  <p>Where the pricing does still differ is in the <em>near</em>-batch tiers that sit between interactive and overnight, and in whether the batch discount stacks with caching.</p>
+  <ul>
+    <li><strong>OpenAI sells intermediate windows.</strong> As of December 2026 the flex-processing guide prices background mode in the Responses API at 30% below standard for a 2-hour completion window and 40% below for an 8-hour one, with the discount applying to follow-up requests as well. Flex itself is priced at Batch API rates. If your work can wait two hours but not twenty-four, that middle tier exists only here.</li>
+    <li><strong>Google lets caching compound, on newer models only.</strong> Google's docs state that on Gemini 2.5 the cache discount takes precedence and the two do not stack, while on Gemini 3 and later the cache and batch discounts combine for a 95% total discount on cached input tokens. That is the single largest price lever in this comparison, and it is model-generation gated.</li>
+    <li><strong>Anthropic's caching advice is operational, not price-related.</strong> Because batches can take longer than the 5-minute default cache lifetime, the docs recommend the 1-hour cache duration for batches with shared context — and <code>max_tokens: 0</code> cache pre-warming is explicitly unsupported inside a batch, since an ephemeral entry written during batch processing would likely expire before the follow-up ran.</li>
+  </ul>
+  <p>None of that changes the headline. If you are choosing a batch platform on price, you are choosing on a tie.</p>
+</section>
+
+<section>
+  <h2>Anthropic Message Batches — the strictest contract, and the clearest one</h2>
+  <p>A Message Batch holds up to 100,000 requests or 256 MB, whichever comes first. Results become available when every message has completed <em>or</em> after 24 hours, whichever comes first, and batches expire if processing has not completed within 24 hours. Results stay downloadable for 29 days after creation; after that the batch is still visible but the results are gone.</p>
+  <p>Two details matter more than the limits. First, expiry is per request, not per batch: each result carries a type, and an <code>expired</code> result means the batch hit its 24-hour expiration before that request reached the model — and you are not billed for it. The same is true of <code>canceled</code>. You therefore always get a complete accounting of which inputs were and were not served, which is the thing a pipeline needs in order to resubmit exactly the remainder.</p>
+  <p>Second, the docs say out loud that expiry is load-dependent: processing "might be slowed down based on current demand and your request volume. In that case, you might see more requests expiring after 24 hours." That is the honest version of what every batch platform does, and it is why the planning number for batch is not latency but <em>expiry share under load</em>.</p>
+<pre class="standalone"><span class="c-cm"># the only batch metric worth alerting on</span>
+submitted        = 100000
+succeeded        =  97320
+errored          =    410
+expired          =   2270          <span class="c-cm"># unbilled, but unserved</span>
+
+expiry_share     = 2270 / 100000   <span class="c-cm"># = 2.27%</span>
+<span class="c-cm"># a 4-pass pipeline at 2.27% per pass leaves 0.0027% unserved</span>
+<span class="c-cm"># ...but each pass costs another 24h, so the real deadline is 96h</span>
+<span class="c-cm"># budget the passes, not the hours</span></pre>
+</section>
+
+<section>
+  <h2>OpenAI Batch — partial results, and files that expire on their own schedule</h2>
+  <p>Per the create-batch reference, one input file holds up to 50,000 requests and up to 200 MB; larger workloads split across multiple batches. The completion window on the Batch API is 24 hours. On expiry — that is, when the batch could not complete within its window — remaining work is cancelled and any already-completed work is returned, and cancelling a batch yourself likewise leaves partial results in the output file.</p>
+  <p>The second clock is the one teams forget. Batch output and error files expire 30 days after file creation by default, and <code>output_expires_after</code> lets you choose anything from 1 hour to 30 days, measured from file creation. If your warehouse loader runs weekly and your retention is set to hours, the batch succeeded and the data is still gone.</p>
+</section>
+
+<section>
+  <h2>Vertex AI and the Gemini API — the clock starts late</h2>
+  <p>This is the one genuinely different model in the comparison, and it is easy to misread as the most generous. Gemini batch jobs are "designed to complete within a 24-hour turnaround time", and on Vertex that 24 hours is measured <em>from when the job starts running</em> — explicitly not counting queue time. Before it runs, the job waits in a shared capacity pool: there are no predefined quota limits, and "when our service experiences high traffic, your batch job will queue for capacity. The job remains in queue for up to 72 hours before it expires." After 24 hours of running, incomplete jobs are cancelled and you are charged only for completed requests.</p>
+  <p>Add the two and the documented worst case is 96 hours, not 24. In exchange you get the largest job size in the comparison — up to 200,000 requests per job, with a 1 GB file size limit for Cloud Storage input on Vertex, against a 2 GB JSONL limit on the Gemini API surface — and no quota to raise before you start.</p>
+  <div class="callout warn">
+    <p>The Vertex and Gemini API surfaces publish <em>different</em> limits for what looks like the same feature (1 GB versus 2 GB input, different queue semantics). Confirm which surface your SDK is actually calling before you size a job against a number from the other one.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Amazon Bedrock — the only adjustable deadline, and the weakest guarantee</h2>
+  <p>Bedrock's <code>CreateModelInvocationJob</code> takes a <code>timeoutDurationInHours</code> field: "the duration in hours after which the job will time out", default 24, valid values 24 to 168. Nowhere else in this comparison can you buy a week.</p>
+  <p>What you give up is priority. Bedrock documents that on-demand requests are prioritised over batch jobs, so processing time depends on available capacity and completion is not guaranteed. Per-job record minimums and maximums vary by model and region and live in Service Quotas rather than the guide — launch-era material quotes a 1,000-record minimum and a 50,000-record maximum, and later posts quote different figures, so the console is the only trustworthy source. Concurrency is also regional: the limit on in-progress plus submitted jobs for a given base model is a per-region quota.</p>
+  <p>Read together: Bedrock is the right answer when the job is enormous and the deadline is soft, and the wrong answer when you need a hard answer by morning.</p>
+</section>
+
+<section>
+  <h2>Cross-cutting: three questions, and only the first one is about time</h2>
+  <figure>
+    <img src="/blogs/openai-batch-vs-message-batches-vs-gemini-batch-vs-bedrock-batch/compare-clock-start.svg" alt="Diagram of three batch stages — submitted, queued for capacity, running — with brackets showing that Anthropic and OpenAI measure 24 hours end to end, Vertex measures 24 hours of running only after up to 72 hours queued, and Bedrock measures a caller-set timeout of 24 to 168 hours." width="900" height="300" loading="lazy" />
+    <figcaption>The same word, "24 hours", covers three different spans of wall clock.</figcaption>
+  </figure>
+
+  <h3>When does the clock start?</h3>
+  <p>Anthropic and OpenAI both measure from submission, which makes the deadline schedulable: a job submitted at 18:00 is resolved one way or the other by 18:00 tomorrow, and a nightly pipeline can be built on that. Vertex measures only the running phase, which makes the deadline a function of someone else's traffic — the queue is uncharged and invisible, and it can be three days long. Bedrock makes the deadline a parameter, which is the most flexible and the least predictive, because the timeout is a ceiling on your patience rather than a commitment from the service.</p>
+
+  <h3>What comes back when it is hit?</h3>
+  <p>All four return the work that finished, but they package it differently, and the packaging decides how hard resubmission is. Anthropic hands you a typed result per request — <code>succeeded</code>, <code>errored</code>, <code>canceled</code>, <code>expired</code> — so the remainder is a filter on the result stream. OpenAI returns completed work and cancels the rest, so the remainder is a set difference between your input file and the output file. Vertex cancels incomplete requests and bills only the completed ones. Bedrock gives you whatever landed in S3, which means your reconciliation is a join against your own manifest. Every one of these is workable; only the first is free.</p>
+
+  <h3>What do you pay for work that never ran?</h3>
+  <p>Nothing, on all four — Anthropic states it for <code>expired</code> and <code>canceled</code> requests, Vertex states you are charged only for completed requests, and OpenAI and Bedrock bill per token processed. This is the quiet reason batch is safe to retry aggressively: a missed window costs you time, not money. The corollary is that your cost model for batch should be built on tokens served, while your <em>schedule</em> model should be built on the fraction that were not.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>Your situation</th><th>Pick</th><th>Because</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Nightly job that must be loaded by morning</td><td>Anthropic or OpenAI</td><td>The clock starts at submission, so the deadline is schedulable</td></tr>
+      <tr><td>Resubmission logic must be cheap</td><td>Anthropic Message Batches</td><td>Typed per-request results make the remainder a filter, not a join</td></tr>
+      <tr><td>Can wait 2–8 hours, not 24</td><td>OpenAI background mode</td><td>Only platform selling 30%/40% intermediate windows</td></tr>
+      <tr><td>200k requests sharing a huge cached prefix, on Gemini 3+</td><td>Gemini / Vertex batch</td><td>Cache and batch discounts stack to 95% off cached input</td></tr>
+      <tr><td>Multi-day backfill, soft deadline, data already in S3</td><td>Bedrock batch</td><td>Only adjustable timeout; up to 168 hours</td></tr>
+      <tr><td>You need a completion guarantee</td><td>None of them</td><td>All four document best-effort capacity; buy provisioned throughput instead</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Is the batch discount really 50% everywhere?</h3>
+  <p>Yes, as of December 2026, on all four platforms, for the models each supports in batch. Anthropic, OpenAI, Google and AWS all publish 50% off their respective standard or on-demand token prices for asynchronous batch work.</p>
+  <h3>Can I combine batch pricing with prompt caching?</h3>
+  <p>On Gemini 3 and later, yes — Google documents a combined 95% discount on cached input tokens, while on Gemini 2.5 the cache discount takes precedence instead. On Anthropic, caching works inside a batch but you should use the 1-hour cache duration, since the 5-minute default will usually expire mid-batch.</p>
+  <h3>What actually happens to my requests if a batch expires?</h3>
+  <p>You keep the completed work on every platform and you are not billed for the rest. Anthropic marks unserved requests <code>expired</code> in the results; OpenAI cancels the remainder and returns what finished; Vertex cancels incomplete requests and charges only completed ones; Bedrock leaves whatever was written to your output location.</p>
+  <h3>Why would a batch take longer than the documented window?</h3>
+  <p>Because none of these services promises completion. Anthropic's docs say processing may slow with demand and your own volume, and that you may then see more requests expiring at 24 hours. Bedrock prioritises on-demand traffic over batch. Vertex queues for capacity before the clock even starts.</p>
+  <h3>How large can one batch be?</h3>
+  <p>Anthropic: 100,000 requests or 256 MB. OpenAI: 50,000 requests or 200 MB per input file. Vertex: 200,000 requests, with a 1 GB Cloud Storage input limit (the Gemini API surface documents a 2 GB JSONL limit). Bedrock: per-model record minimums and maximums in Service Quotas, which you should read in the console rather than in a blog post.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/concepts/batch-and-async-inference">Batch and async inference</a> — the concept, and when deferring work is the right trade.</li>
+    <li><a href="/operations/agentops/bulk-and-backfill-runs">Bulk and backfill runs</a> — running a large one-off job without taking production down with it.</li>
+    <li><a href="/operations/economics-roi/fewer-tokens-vs-cheaper-tokens">Fewer tokens vs cheaper tokens</a> — where a 50% discount ranks against the other levers.</li>
+    <li><a href="/concepts/prompt-caching">Prompt caching</a> — the discount that stacks, and the lifetimes that decide whether it does.</li>
+    <li><a href="/operations/agentops/timeouts-and-deadline-budgets">Timeouts and deadline budgets</a> — propagating a deadline through a system that does not share your clock.</li>
+  </ul>
+  <h3>Primary sources:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/build-with-claude/batch-processing">Anthropic — Batch processing</a></li>
+    <li><a href="https://platform.openai.com/docs/api-reference/batch/create">OpenAI — Create batch (API reference)</a> and <a href="https://developers.openai.com/api/docs/guides/flex-processing">Flex processing</a></li>
+    <li><a href="https://ai.google.dev/gemini-api/docs/batch-api">Google — Gemini Batch API</a></li>
+    <li><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/batch-inference-create.html">AWS — Create a batch inference job</a></li>
+  </ul>
+</section>
