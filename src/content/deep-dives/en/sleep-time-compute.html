@@ -1,0 +1,94 @@
+<section class="phase">
+  <div class="phase-num">N14</div>
+  <div class="week">Deep Dive · Reasoning &amp; Test-Time Compute</div>
+  <h2>Thinking before the question arrives pays about 5× — and only at the small budgets.</h2>
+  <p class="goal">Pre-computing over a context before any query lands is the one test-time-compute lever whose return turns negative exactly where you would normally reach for more compute: the published result is roughly 5× less test-time compute for the same accuracy, but at the highest test-time budgets the plain baseline wins outright. Sleep-time compute is a latency and amortisation instrument, not an accuracy instrument, and whether it pays is decided by one ratio you can measure before you build it — queries per context version.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The setup: the context arrives before the question does.</h3>
+
+    <p>Standard test-time scaling assumes context and query land together. You get the document and the question in the same turn, and every token of reasoning is spent inside the latency budget the user is watching. But most agent deployments are not shaped like that. The codebase exists before anyone asks about it; the patient record, the contract, the ticket history, the dashboard all sit there between queries. The context is stateful and the query is late.</p>
+
+    <p><em>Sleep-time Compute: Beyond Inference Scaling at Test-time</em> (Lin et al., Letta and UC Berkeley, arXiv 2504.13171, April 2025) names the obvious move and measures it. Split the prompt into context <em>c</em> and query <em>q</em>; while the system is idle, let the model reason over <em>c</em> alone and rewrite it into a richer representation <em>c′</em> — inferences drawn, intermediate quantities computed, implications made explicit. When <em>q</em> arrives, answer against <em>c′</em>. The authors built stateful variants of two existing benchmarks (Stateful GSM-Symbolic and Stateful AIME) by doing exactly that split, and released the code and data.</p>
+
+    <p>The headline numbers, as published: sleep-time compute cuts the test-time compute needed to reach a given accuracy by about 5×; scaling the sleep-time pass further raises accuracy by up to 13%; and on a multi-query variant, amortising one sleep-time pass across several related queries about the same context cuts the average cost per query by about 2.5×.</p>
+
+    <div class="callout">
+      <p>This is not prompt caching, and conflating the two will cost you the benefit. <a class="xref" href="/concepts/prompt-caching">Prompt caching</a> stores the same tokens so you do not pay to re-process them. Sleep-time compute stores <em>different, better</em> tokens — the output of reasoning you have already done. One saves the input rate; the other moves output tokens out of the user's latency window. They compose, and the composition is where the money is.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The result inverts at high budgets, and that is the whole decision.</h3>
+
+    <p>Read past the headline and the paper reports something more useful than a win: at the highest test-time budgets, the test-time-only baseline slightly outperforms sleep-time compute. The 5× lives at the low end of the curve. The crossing is not a caveat — it is the shape of the instrument.</p>
+
+    <p>Why it crosses is intuitive once stated. The sleep-time pass has to guess which inferences the query will need. It is reasoning without the question, so it draws a broad set of implications, most of which go unused. A test-time pass with a large budget reasons <em>toward the actual question</em> and spends every token on-target. Pre-computation trades precision for position: the work happens earlier, which is worth a great deal when the budget is tight and worth less than nothing when it is not.</p>
+
+    <p>That gives you a clean rule. If your failure mode is "we cannot afford to think long enough at request time" — a strict latency SLO, an interactive surface, a cheap executor model — sleep-time compute is the right lever. If your failure mode is "the model gets this class of problem wrong even with a long budget", it is the wrong one, and <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/verifier-guided-search">verifier-guided search</a> or a stronger model is what you want. The same paper reports sleep-time compute beating pass@k parallel scaling at an equal test-time token budget, which sharpens the comparison: against other ways of spending the <em>same</em> request-time tokens it wins; against spending more of them it does not.</p>
+
+    <div class="callout warn">
+      <p>The reflex this breaks is the one <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/budget-awareness-not-budget-size">budget awareness, not budget size</a> keeps warning about. A plateau at high test-time budget is not an invitation to add a sleep-time pass on top. At that point you are already on the segment of the curve where the baseline is ahead, and the pre-computation is pure added cost.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The economics are a single ratio: queries per context version.</h3>
+
+    <p>One sleep-time pass costs <em>S</em> output tokens and is charged whether or not anyone ever asks a question. Each query it serves saves <em>Δ</em> test-time tokens. The pass pays for itself at <em>S / Δ</em> queries, and the denominator of that fraction is set by how predictable your queries are from the context — which is the paper's own finding about where gains concentrate.</p>
+
+<pre class="standalone"><span class="c-cm"># illustrative, with your own measured S and delta</span>
+S      = <span class="c-st">4000</span>   <span class="c-cm"># output tokens for one sleep-time pass over one context</span>
+delta  = <span class="c-st">800</span>    <span class="c-cm"># test-time output tokens saved per query, measured</span>
+breakeven = S / delta          <span class="c-out">-&gt; 5 queries per context version</span>
+
+<span class="c-cm"># now the part teams forget: versions, not contexts</span>
+<span class="c-cm"># a context edited 3x/day with 6 queries/day pays nothing:</span>
+queries_per_version = <span class="c-st">6</span> / <span class="c-st">3</span>    <span class="c-out">-&gt; 2.0   &lt; 5   NOT worth it</span>
+<span class="c-cm"># a repo touched weekly with 40 queries/week pays 8x over:</span>
+queries_per_version = <span class="c-st">40</span> / <span class="c-st">1</span>   <span class="c-out">-&gt; 40.0  &gt; 5   worth it</span>
+</pre>
+
+    <p>The denominator is versions, not contexts, and that is the trap. Every edit to <em>c</em> invalidates <em>c′</em>, because <em>c′</em> contains conclusions drawn from bytes that no longer exist. A document under active revision can have a high query rate and still never reach break-even, since each version is queried once or twice before being replaced. The invalidation discipline is the same one <a class="xref" href="/deep-dives/retrieval-and-rag/index-freshness-and-invalidation">index freshness and invalidation</a> sets out for retrieval indexes, and it has the same failure: a stale derived artefact is worse than no artefact, because it is confidently wrong rather than absent.</p>
+
+    <p>There is a second line item that does not appear in the paper and will appear on your invoice. Pre-computing over contexts nobody queries is exactly the spend <a class="xref" href="/operations/economics-roi/the-cost-of-an-idle-agent">the cost of an idle agent</a> is about. If 90% of your contexts are never asked about, your effective <em>S</em> is ten times the measured one. Rank contexts by query probability and pre-compute the head, not the tail.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>What <em>c′</em> should contain, and the one thing it must not.</h3>
+
+    <p>The representation is where implementations diverge, and the useful constraint is that <em>c′</em> is read by a model under a tight budget. It must be cheaper to use than the raw context, or it has moved cost rather than removed it.</p>
+
+    <ul>
+      <li><strong>Derived quantities, computed once.</strong> Totals, differences, date arithmetic, resolved references, units normalised. These are the cases where the paper's benchmarks come from — a query that needs an intermediate value gets it for free.</li>
+      <li><strong>Implications made explicit.</strong> The sentence the context implies but never states. This is where the breadth problem lives: write the ten most likely implications, not the hundred possible ones, and measure which get used.</li>
+      <li><strong>Pointers back to the source, with provenance.</strong> Every claim in <em>c′</em> should carry the span of <em>c</em> it came from, so a query that needs to verify can, and so invalidation can be scoped to the edited span instead of discarding the whole artefact.</li>
+      <li><strong>Not the raw context again.</strong> If <em>c′</em> is a summary that drops detail, you have built <a class="xref" href="/deep-dives/memory-and-context/context-compaction">context compaction</a> and should evaluate it as compaction, with its own loss measurement. Sleep-time compute <em>adds</em> inferences; compaction <em>removes</em> tokens. Doing both in one pass means you cannot tell which one moved your accuracy.</li>
+    </ul>
+
+    <p>Treat the write as a write. The pass is a background producer of durable derived state, which is precisely the problem <a class="xref" href="/deep-dives/memory-and-context/memory-write-path-architectures">memory write-path architectures</a> covers: it needs a version, an owner, a scope, and a supersession rule. The cheapest serious version is to store <em>c′</em> alongside the hash of <em>c</em> and refuse to serve it when the hash moves.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Measuring it honestly: three numbers, one of which is uncomfortable.</h3>
+
+    <p>The evaluation that tells you whether this worked is not "did accuracy go up". It is a budget-matched comparison, and it needs three measurements.</p>
+
+    <p><strong>Accuracy at a fixed test-time token budget.</strong> Hold request-time tokens constant and compare with and without <em>c′</em>. This is the only comparison that isolates the effect, and it is the one the paper runs. Comparing a sleep-time system against a baseline that was allowed to think longer measures nothing.</p>
+
+    <p><strong>Total tokens per answered query, including unqueried contexts.</strong> Sleep-time tokens are output tokens at output rates, and they are spent speculatively. A dashboard that reports only request-time usage will show this feature as a pure win while the bill goes up — the same accounting gap <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">accounting for reasoning tokens</a> describes, with the speculation added.</p>
+
+    <p><strong>Utilisation of <em>c′</em>.</strong> What fraction of the pre-computed material is actually read or cited when answering? This is the uncomfortable one, because it is usually low, and it is also the only direct measurement of query predictability — the variable that decides everything above. A utilisation of 10% means you are paying for ten inferences to use one, which may still be correct at a tight latency SLO and is certainly not correct at a loose one.</p>
+
+    <p>Then re-derive the break-even whenever a price or a model changes. The arithmetic here is denominated in output tokens on both sides, so it is more stable than the mixed input/output trades in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/inference-time-scaling">inference-time scaling</a> — but a cheaper executor model raises <em>Δ</em>, which lowers the break-even and can flip a context class from unworthy to worthy without you touching the system.</p>
+
+    <div class="callout tip">
+      <p><strong>Do this.</strong> Before building a sleep-time pass, measure two things on last month's traffic: queries per context <em>version</em> (not per context), and the fraction of queries whose answer is predictable from the context alone. If the first is below about five and the second is low, stop — you are on the segment of the curve where plain test-time compute wins, and the published 5× does not apply to you. If both look good, build the narrow version first: pre-compute only derived quantities and explicit implications, store <em>c′</em> keyed on a hash of <em>c</em> and refuse to serve it when the hash moves, pre-compute only the contexts in the top decile of query probability, and evaluate at a <em>fixed</em> request-time token budget. Report total tokens per answered query, including every context nobody asked about — that is the number this feature is usually hiding.</p>
+    </div>
+  </div>
+</section>

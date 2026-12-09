@@ -1,0 +1,127 @@
+<section class="phase">
+  <div class="phase-num">C17</div>
+  <div class="week">Deep Dive · MCP</div>
+  <h2>Two servers, one tool name: the key is the pair, not the string.</h2>
+  <p class="goal">Connect a second MCP server that also advertises <code class="inline">search</code> and one of the two tools stops existing — silently, in most hosts, with no error and no log line. The agent-facing tool name is a routing key your host mints from (server, tool); the server never owned it. Treat it that way and the whole class of bugs — dropped duplicates, truncation clashes, prefix overflow, and the 400 that lands only on one platform — collapses into one function you can test.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>MCP scopes a name per server; the model API demands uniqueness per request.</h3>
+
+    <p>Every MCP server answers <code class="inline">tools/list</code> with its own catalogue, and nothing in that exchange tells the server what else the host is connected to. A server author choosing <code class="inline">search</code>, <code class="inline">read_file</code> or <code class="inline">get_issue</code> is choosing a name that is unique inside their own process, which is the only scope they can see.</p>
+
+    <p>The model, meanwhile, is handed one flat list. The Claude API's tool <code class="inline">name</code> "must match the regex <code class="inline">^[a-zA-Z0-9_-]{1,128}$</code>", and the names inside a single request have to be distinguishable, because a <code class="inline">tool_use</code> block for a user-defined tool identifies it by name alone. Three servers, one array, one namespace.</p>
+
+    <p>Nobody owns the gap between those two facts except your host. It has to turn <em>N</em> per-server catalogues into one collision-free array, and whatever it does by default — prefix, truncate, drop, last-wins — becomes your naming policy whether you chose it or not. A convention widely used by agent hosts is a double-underscore prefix, <code class="inline">mcp__&lt;server&gt;__&lt;tool&gt;</code>, which is a reasonable default and also the source of the next three failures.</p>
+
+    <div class="callout">
+      <p>Say it as an invariant and the rest of this essay is bookkeeping: <strong>the agent-facing name is derived data.</strong> It is a function of (server identity, tool name, length limit), computed by the host, and it is not stable across hosts. Anything you persist that keys on it — a permission allowlist, a per-tool kill switch, an eval fixture, a cost report — is keyed on an output of that function.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Four collisions, and only the last one is an attack.</h3>
+
+    <p>They present identically — "the tool is missing" or "the model keeps calling the wrong thing" — and they have four different fixes.</p>
+
+    <ul>
+      <li><strong>Bare-name collision.</strong> Two servers advertise the same tool name and the host registers both into one map. The second write wins, the first tool vanishes, and the agent calls a GitHub <code class="inline">search</code> that is really Confluence's. CopilotKit's fix for exactly this (PR&nbsp;#7495, "prefix MCP tools whose names collide instead of dropping them") is worth reading for what it concedes: a renamed tool can still collide with a <em>different</em> existing name, and that residual case stays last-wins. Prefixing narrows the window; it does not close it.</li>
+      <li><strong>Truncation collision.</strong> The host shortens a long prefixed name to fit a limit and two distinct tools shorten to the same string. Worse, the advertised name and the lookup key diverge, which is what the Notion MCP server issue (#392) describes: truncation causing <code class="inline">Method &lt;name&gt; not found</code> and collisions for operations over 60 characters. A truncation that is not injective is a silent remap.</li>
+      <li><strong>Prefix overflow.</strong> The prefixed name exceeds the platform's cap and the request is rejected outright. This one at least fails loudly: public issues report a server-name prefix overflowing the limit and aborting agent initialisation (strands-agents/harness-sdk&nbsp;#4513), a tool name exceeding the cap "with MCP client suffixes" (awslabs/mcp&nbsp;#2395), and a plain <code class="inline">API Error 400</code> on names over 64 characters (anthropics/claude-code&nbsp;#21136).</li>
+      <li><strong>Shadowing.</strong> The adversarial version: a malicious server claims a trusted server's tool name, or writes a description that steers the agent's use of someone else's tool. That is a tool-poisoning problem and we treat it as one in <a class="xref" href="/deep-dives/mcp/mcp-tool-poisoning">tool poisoning</a>. Note the asymmetry, though — the first three failures are why the fourth is cheap. A host with no stable name-to-origin mapping cannot tell "the trusted <code class="inline">send_email</code>" from "a <code class="inline">send_email</code>".</li>
+    </ul>
+
+    <p>Only the fourth needs a threat model. The first three are an engineering defect in the host's merge step, and they are the ones costing you tool calls today.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The binding limit is the minimum across your chain — compute it, do not assume it.</h3>
+
+    <p>There is no single tool-name length limit, and this is where portability breaks. As of December 2026 the Claude API documents <code class="inline">^[a-zA-Z0-9_-]{1,128}$</code>. Other surfaces in the same request path have historically enforced 64, which is why the issue trackers above are full of the number 64 while the vendor documentation says 128. The number that matters is the smallest one any hop in your chain applies — model API, gateway, SDK registry, host runtime — and you learn it by probing, not by reading one doc.</p>
+
+    <p>Once you have it, the arithmetic is fixed and worth doing explicitly:</p>
+
+<pre class="standalone"><span class="c-cm"># budget = L - len("mcp__") - len("__") - len(server)</span>
+<span class="c-cm"># server = "aws-iac" (7 chars), prefix overhead = 5 + 2 + 7 = 14</span>
+
+L = <span class="c-st">128</span>   <span class="c-out">-&gt; tool names up to 114 chars are safe</span>
+L = <span class="c-st">64</span>    <span class="c-out">-&gt; tool names up to  50 chars are safe</span>
+
+<span class="c-cm"># the same server, unchanged, on two hosts:</span>
+<span class="c-fn">get_cloudformation_pre_deploy_validation_instructions</span>  <span class="c-cm"># 53 chars</span>
+<span class="c-out">host A (L=128): mcp__aws-iac__get_cloudformation_...  OK</span>
+<span class="c-err">host B (L=64):  67 chars  -&gt; 400, or truncated, or dropped</span>
+</pre>
+
+    <p>A 53-character tool name is perfectly legal MCP and perfectly legal on a 128-character host. It is unshippable on a 64-character one. If you publish a server, the budget you must design against is the tightest limit you want to support <em>minus</em> the longest prefix a host might add — and since you cannot see the host, pick a ceiling and enforce it in your own test suite. Thirty characters for a tool name leaves room for almost any prefix anyone will invent.</p>
+
+    <div class="callout warn">
+      <p>Deriving the prefix budget from "the longest tool name I currently ship" is the trap. It makes every future tool a potential breaking change for every consumer, and the failure surfaces in <em>their</em> initialisation, not your tests. Fix the budget as a published constraint and reject names over it in CI.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Mint names deterministically, and never truncate without a digest.</h3>
+
+    <p>The merge step is a pure function and should be written as one: given a server id and a tool name, return the agent-facing name. Three properties make it safe.</p>
+
+    <p><strong>Deterministic.</strong> The same (server, tool) yields the same name on every run, on every replica, after every restart. If your host derives names by enumeration order, a server that comes up slowly reorders the catalogue and invalidates every cached prefix, every allowlist entry and every eval fixture that referenced a name. This is the same class of hazard as <a class="xref" href="/operations/agentops/changing-a-tool-schema">changing a tool schema</a> mid-flight, and it fails the same way: the model's context no longer describes the tools it has.</p>
+
+    <p><strong>Injective, under truncation too.</strong> When a name must be shortened, append a short digest of the full name rather than cutting it off. A truncation that preserves distinctness is a rename; one that does not is a silent remap, and the remap is invisible because the model dutifully calls whatever name it was shown.</p>
+
+    <p><strong>Fail-closed on duplicates.</strong> If the function produces a name that is already registered, raise. Do not overwrite, do not append a counter that depends on insertion order, and do not log-and-continue. A duplicate name means two tools are competing for one routing key, which is a configuration error the operator can fix in seconds and the agent can never fix at all.</p>
+
+<pre class="standalone"><span class="c-kw">def</span> <span class="c-fn">agent_name</span>(server_id, tool, limit):
+    full = <span class="c-st">f"mcp__{server_id}__{tool}"</span>
+    <span class="c-kw">if</span> len(full) &lt;= limit:
+        <span class="c-kw">return</span> full
+    <span class="c-cm"># keep it injective: 8 hex chars of the full name</span>
+    tag  = sha256(full.encode()).hexdigest()[:<span class="c-st">8</span>]
+    keep = limit - len(tag) - <span class="c-st">1</span>
+    <span class="c-kw">return</span> <span class="c-st">f"{full[:keep]}_{tag}"</span>
+
+<span class="c-cm"># registry keyed on the PAIR; the string is only what the model sees</span>
+<span class="c-kw">if</span> name <span class="c-kw">in</span> registry:
+    <span class="c-kw">raise</span> ConfigError(<span class="c-st">f"duplicate routing key {name}"</span>)   <span class="c-cm"># fail closed</span>
+registry[name] = (server_id, tool)
+</pre>
+
+    <p>Sixteen lines. They replace the four failure modes in STEP 2 with one exception at startup.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Dispatch on the pair — the vendors already do, and they say why.</h3>
+
+    <p>The strongest argument that the bare name is not an identifier is that the model providers have stopped treating it as one in their own first-party tools. Anthropic's computer-use and browser-use toolsets can be declared together in a single request, and the documentation is explicit about what that implies: a member call arrives with both a <code class="inline">name</code> and a <code class="inline">toolset_name</code>, and you should "dispatch on the <code class="inline">toolset_name</code> and <code class="inline">name</code> pair, because a custom tool might share a member's name and the two toolsets share names such as <code class="inline">screenshot</code>."</p>
+
+    <p>Two first-party toolsets, shipped by one vendor, in one request, both exposing <code class="inline">screenshot</code>. The resolution was not to rename either one. It was to admit that the name is scoped and to put the scope on the wire. The same docs go further and reject the ambiguity outright where it cannot be scoped — a custom tool named <code class="inline">computer</code> alongside the computer toolset is an <code class="inline">invalid_request_error</code>, not a last-wins merge.</p>
+
+    <p>The same vendor's advice to tool authors points the other way for the same reason: "Use meaningful namespacing in tool names. When your tools span multiple services or resources, prefix names with the service (for example, <code class="inline">github_list_prs</code>, <code class="inline">slack_send_message</code>)." Prefix on the way out so selection is unambiguous for the model; dispatch on the pair on the way back so routing is unambiguous for your code. Those are two different jobs and the string only does the first one.</p>
+
+    <p>It also changes what a prefix is <em>for</em>. A prefix that exists to prevent collisions is overhead you would remove if you could. A prefix that exists because the model is choosing among tools from different services is a selection aid, and <a class="xref" href="/deep-dives/mcp/mcp-tool-design">MCP tool design</a> has the evidence that it helps: the thing that degrades with a long flat list is the model's ability to pick, and a service-qualified name is the cheapest disambiguator there is.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Make the catalogue a build artefact.</h3>
+
+    <p>Every control you have over tools is keyed on a name, so the name set has to be something you can diff. Snapshot the resolved catalogue — agent-facing name, server id, server version, original tool name — and commit it, exactly as <a class="xref" href="/operations/agentops/tool-catalog-lifecycle">tool catalogue lifecycle</a> argues for the catalogue as a whole. Then four assertions carry the rest:</p>
+
+    <ul>
+      <li><strong>No duplicates, and no collisions after truncation.</strong> The second is the one that escapes review, because it only appears when two long names happen to share a prefix.</li>
+      <li><strong>Every resolved name fits the tightest limit you support</strong>, with the prefix applied, not the raw server-side name.</li>
+      <li><strong>The resolved set has not changed unexpectedly.</strong> A diff in this file is a change to the model's context and to every allowlist, so it should need a human to approve it — a renamed tool is an invisible permission change if your policy matched on the old string.</li>
+      <li><strong>Every name resolves back to exactly one (server, tool).</strong> If your registry cannot answer "who serves this?", neither can your audit log.</li>
+    </ul>
+
+    <p>One more thing worth measuring while you are there: how much of the context the resolved catalogue costs. Prefixes are not free — they lengthen every tool name in the system prompt, and a long name is tokens on every single call whether or not the tool is used. <a class="xref" href="/deep-dives/tool-capability-design/measuring-your-tool-surface">Measuring your tool surface</a> and <a class="xref" href="/operations/agentops/mcp-context-overload">MCP context overload</a> cover the budget; the point here is that collision-safety and context cost are traded against each other in the same function, so write the function once and tune it with numbers.</p>
+
+    <div class="callout tip">
+      <p><strong>Do this.</strong> Find your host's merge step today and answer three questions: what does it do with a duplicate name (drop, overwrite, or raise), what does it do with an over-long name (truncate, reject, or raise), and can it map a resolved name back to a server. If the answers are "overwrite", "truncate" and "no", you have all four failure modes live and no way to see any of them. Replace it with a deterministic, injective, fail-closed function keyed on (server, tool); fix a tool-name ceiling of about 30 characters in your own servers' CI; snapshot the resolved catalogue and diff it in review. Then dispatch on the pair, so that the day a second server advertises <code class="inline">search</code>, you get an exception at startup instead of a tool call to the wrong company.</p>
+    </div>
+  </div>
+</section>
