@@ -1,0 +1,93 @@
+<p class="lede">Anthropic 的 advisor 工具让一个便宜的执行模型在生成途中停下来、向一个更强的模型要一份计划——在同一次 API 请求里，不经客户端往返——而文档明明白白地写着："顶层 <code>usage</code> 字段只反映执行模型的 token。顾问 token 不会被汇总进顶层总数。"如果你的成本看板读的是顶层 usage 对象——几乎每个成本看板都这么读——那么这个特性对它是不可见的，而它正在按一个前沿模型的费率花钱。这只是你手上五道控制里，不跨过那道边界的其中之一。</p>
+
+<section>
+  <h2>这个工具做什么</h2>
+  <p>你像声明一个 server tool 那样声明它——<code>type: "advisor_20260301"</code>、<code>name: "advisor"</code>、一个必填的顾问 <code>model</code>，再加上 <code>advisor-tool-2026-03-01</code> 这个 beta 头——然后由执行模型决定何时用它。没有自动触发。它触发时，执行模型发出一个 input 为空的 <code>server_tool_use</code> 块，Anthropic 在服务端对顾问模型跑一次独立推理，建议作为一个工具结果回来、由执行模型读取并接着做下去。用文档的话说："顾问读完整段对话，产出一份计划或一次修正航向，然后执行模型继续完成任务。"</p>
+  <p>关于那次子推理，有两个细节塑造了下游的一切。顾问"在它自己那份由 Anthropic 提供的系统提示下运行，并接收执行模型的完整记录"，而且它"不带工具、不带上下文管理地运行"。所以它不是一个子智能体：它不能动手、不能查任何东西，返回的除了文本什么都没有。它意在适配的是"长时程的智能体工作负载（编码智能体、计算机操作、多步研究流水线）——其中多数轮次是机械的，但有一份出色的计划至关重要"。</p>
+  <p>配对规则按能力排序："顾问必须是 Claude Sonnet 4.6 或更强的模型，并且至少要与执行模型同等强"，而能力相当的模型之间允许互为顾问。经济上的说法也是具体的、而非魔法的——"顾问的输出通常是 400 到 700 个文本 token，若含思考则总计 1,400 到 1,800 个 token。成本节省来自顾问并不生成你那份完整的最终输出。"</p>
+  <div class="callout">
+    <p>最后那句话就是全部的卖点，而且它很诚实。你并没有以便宜模型的价格拿到前沿智能。你拿到的是以 1,400–1,800 个 token 为价的前沿<em>规划</em>，而随后那几千个执行 token 按便宜模型的费率付。文档并不夸大它："结果因任务而异。请在你自己的工作负载上评估。"</p>
+  </div>
+</section>
+
+<section>
+  <h2>那道记账边界</h2>
+  <figure>
+    <img src="/blogs/the-advisors-tokens-are-not-in-the-total/arch-advisor-sub-inference.svg" alt="在同一次 Messages API 请求内，执行模型发出一个 server_tool_use 块，触发一次在更强模型上的顾问子推理，后者只返回建议文本。usage.iterations 数组按推理逐条记账，而响应的顶层 usage 字段只数执行模型的 token。" width="900" height="500" loading="lazy" />
+    <figcaption>按推理计价，按请求报告。惊喜就住在这道缝里。</figcaption>
+  </figure>
+  <p>计价是按推理来的："顾问调用作为一次独立的子推理运行，按顾问模型的费率计价"，而明细出现在 <code>usage.iterations[]</code> 里——类型为 <code>advisor_message</code> 的条目按顾问费率计价，类型为 <code>message</code> 的按执行模型费率计价。数据在那儿。它只是不在你代码已经读的那个字段里。</p>
+  <p>这件事比"缺个字段"通常要紧得多，原因在于是谁发起这笔开销。智能体技术栈里每一道成本控制机制，都假定由客户端决定调什么、按什么费率：你挑模型、你设预算、你数次数。而在这里，是<em>执行模型</em>自行酌情决定在一个更贵的模型上跑一次推理，而这个决定与它的计价都发生在你的代码看到响应之前。文档甚至注明了行为上的差异——"Opus 执行模型通常无需额外提示就以恰当的频率调用顾问"，而一句纯文本的提醒对 Haiku 执行模型有帮助、对 Sonnet"没有可测量的效果"。</p>
+  <p>这与<a href="/zh/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">为推理 token 记账</a>所描述的是同一类缺陷——一项在你日志里找不到对应物件的账单费用——但有一处差别让它更糟。推理 token 至少是按你选的那个模型计价的。顾问 token 是按你的模型选的那个模型计价的。</p>
+</section>
+
+<section>
+  <h2>另外四道止步于边界的控制</h2>
+  <figure>
+    <img src="/blogs/the-advisors-tokens-are-not-in-the-total/data-invisible-surfaces.svg" alt="五道控制面对三件事的对照：是否覆盖执行模型的推理、是否覆盖顾问子推理，以及必须补上什么——usage 总数、max_tokens、Priority Tier、调用上限与流式进度。" width="900" height="400" loading="lazy" />
+    <figcaption>每一行都是你已经配置过的一道控制，以及它伸不到的那个地方。</figcaption>
+  </figure>
+  <h3>你的 <code>max_tokens</code> 管不住它</h3>
+  <p>请求的顶层 <code>max_tokens</code>"并不约束顾问子推理的 token"。顾问有它自己的 <code>max_tokens</code> 参数，最小值 1024，推荐起点 2048；不设时则沿用顾问模型自身的输出上限。如果你一直拿 <code>max_tokens</code> 去推每次请求的最坏成本——一个标准且本来站得住的做法——那么这个算式里如今多了一项不是你写的。</p>
+  <h3>你的 Priority Tier 承诺延伸不过去</h3>
+  <p>"在执行模型上的 Priority Tier 承诺并不延伸到顾问。"容量承诺是按模型的，所以一个为执行模型的吞吐保障而设计出来的系统，在每一次顾问调用上，都暴露在另一个、更拥挤的模型的标准档容量之下。失效模式已被列举：顾问侧的限流"以 <code>too_many_requests</code> 出现在工具结果里"，而执行侧的限流则"以 HTTP 429 让整个请求失败"。一个降级，一个停摆——而只有后者看起来像一次故障。</p>
+  <h3>你的上限是按轮的，不是按对话的</h3>
+  <p><code>max_uses</code> 给顾问调用设了上限，但"<code>max_uses</code> 这个上限作用于一整个轮次，而一个轮次可以跨越若干次请求"，而且这个工具"没有内建的对话级上限"。对一个长时运行的智能体，按轮是错误的单位：一次一百轮的会话配上 <code>max_uses: 3</code>，天花板是三百次顾问调用，不是三次。文档给出的补救是在客户端数、并在触到你的天花板时把这个工具从请求里摘掉——客户端计数器是唯一存在的对话级预算。这恰是<a href="/zh/operations/agentops/cost-control-in-the-loop">环内成本控制</a>所警告的那个形状：逐次调用的限制不是预算。</p>
+  <h3>你的流会静下来</h3>
+  <p>顾问子推理不走流式。"顾问运行期间执行模型的流会暂停；随后完整结果在单个事件里抵达"——暂停从顾问那个 <code>server_tool_use</code> 块的 <code>content_block_stop</code> 开始，而在暂停期间"流是安静的，只有大约每 30 秒发出一次的标准 SSE <code>ping</code> 保活"。如果你正在逐 token 向用户渲染输出，那么你现在有了一段必须在界面上解释的静默间隔，而那正是<a href="/zh/playbooks/agent-ux-and-human-interaction/waiting-and-latency-ux">等待与延迟 UX</a> 的全部主题。在语音界面上更糟：一段除了保活什么都没有的空白就是"死寂"失效，它需要口头掩护。</p>
+</section>
+
+<section>
+  <h2>确实设计得好的那些部分</h2>
+  <p>只清点边界问题而不给错误语义记一功是不公平的，而它的错误语义比多数 beta 特性发布时要好。顾问的每一次失败都被包住："执行模型收到那个错误，并在没有进一步建议的情况下继续。请求本身不会失败。"被列举的那些代码——<code>max_uses_exceeded</code>、<code>too_many_requests</code>、<code>overloaded</code>、<code>prompt_too_long</code>、<code>execution_time_exceeded</code>、<code>model_not_found</code>、<code>unavailable</code>——全部作为工具结果抵达，而不是作为异常。建议被当作一个可选输入对待，而这对一项质量改进来说是正确的默认。</p>
+  <p>截断同样是显式的：被设上限的结果带着 <code>stop_reason: "max_tokens"</code>，而建议文本会得到一条可见的提示，形如 <code>[Advisor output truncated at max_tokens=2048.]</code>——于是调小 <code>max_tokens</code> 会响亮地降级，而不是把一份计划在句子中间悄悄剪断。</p>
+  <p>而缓存指引是连回本点一起给出来的，这比它应有的频率要稀罕："当顾问在每段对话里被调用两次或更少时，写缓存的成本高于读缓存所省下的。缓存大约在三次顾问调用时回本，之后越来越好。"旁边还点出了一个陷阱——把 <code>clear_thinking</code> 的 <code>keep</code> 设成 <code>"all"</code> 以外的值会导致顾问侧的缓存未命中，影响的是成本、不是建议质量。</p>
+  <p>在你打算把建议展示给用户之前，还有一处锋利的边值得知道：有些顾问模型返回纯文本的 <code>advisor_result</code>，另一些返回加密的 <code>advisor_redacted_result</code>。"要在你自己的响应里读到建议文本，请使用一个返回纯文本的顾问。"如果你的产品打算展示那份计划，这条约束就替你挑好了顾问模型——这与<a href="/zh/deep-dives/reasoning-and-test-time-compute/reasoning-summaries-and-encrypted-traces">摘要与密封块</a>是同一个采购形状的问题。</p>
+</section>
+
+<section>
+  <h2>什么时候该伸手拿它</h2>
+  <p>文档用它自己的话给出了那两种情形，而两者都值得引用，因为它们在成本上指向相反的方向。"你目前在复杂任务上用 Sonnet：加一个更高档的顾问。用 Opus 能让总成本持平或更低。"以及："你目前用 Haiku、想在智能上上一个台阶：加一个 Opus 或 Fable 顾问。预期成本高于单用 Haiku，但低于把执行模型换成更大的那个。"</p>
+  <p>所以这是一个多了一根新轴的<a href="/zh/concepts/model-routing">模型路由</a>决定。经典路由为每次请求挑一个模型、然后将就它；而顾问这个模式把便宜模型留在那段长而机械的路程上，只在规划的那几个时刻买贵的那个。与<a href="/zh/deep-dives/multi-agent-systems/delegating-to-a-weaker-model">委派给更弱的模型</a>（它把工作往能力阶梯下推）相对，这是把一小片判断往阶梯<em>上</em>推——而顾问没有工具、没有上下文管理这一点，正是让那片保持窄小的原因。</p>
+  <p>不适配清单同样清楚："单轮问答（没有什么可规划的）、纯透传的模型选择器（你的用户本来就自己在选成本与质量的取舍），或者每一轮都确实需要顾问模型全部能力的工作负载。"第三条才是那条诚实的界限。如果任务从头到尾都难，你要的是一个更好的执行模型，不是一位顾问。</p>
+  <ul>
+    <li><strong>在你启用它之前：</strong>把 <code>usage.iterations[]</code> 以 (模型, 迭代类型) 为键归一化进你的成本管道，而不是用那些顶层总数。等第一张账单之后再做，等于做两遍。</li>
+    <li><strong>在工具上显式设 <code>max_tokens</code>。</strong>2048 是文档给的起点；不设则继承顾问自己的上限，而那不是你挑的数字。</li>
+    <li><strong>加一个对话级计数器</strong>，并在触到天花板时把这个工具从请求里摘掉。按轮的 <code>max_uses</code> 是一道限流，不是一笔预算。</li>
+    <li><strong>现在就决定纯文本/加密这条岔路</strong>——如果你有任何打算把计划展示给用户，或在评测里给它打分。</li>
+    <li><strong>在总开销对齐的前提下评估。</strong>拿"执行模型加顾问"去比"只用执行模型"，量的是顾问；拿它去比一个总成本相同的前沿执行模型，量的才是"你是不是本来就该直接买那个更好的模型"。</li>
+  </ul>
+</section>
+
+<section class="faq">
+  <h2>常见问题</h2>
+  <h3>advisor 工具和子智能体是一回事吗？</h3>
+  <p>不是。顾问不带工具、不带上下文管理地运行，而且只返回文本。它不能动手、不能检索、不能写任何东西——它读那段记录，交回一份计划，这让它的成本与爆炸半径都保持很小。</p>
+  <h3>为什么顾问 token 被排除在顶层 usage 之外？</h3>
+  <p>因为计价是按推理的，而顶层字段描述的是执行模型那次推理。完整明细在 <code>usage.iterations[]</code> 里，<code>advisor_message</code> 条目按顾问费率、<code>message</code> 条目按执行模型费率。数据是有的；会误导人的是那个默认字段。</p>
+  <h3>我能强制执行模型去请教顾问吗？</h3>
+  <p>只在那些接受强制工具调用的模型上可以，而且不能与手动扩展思考并用。若干当前的执行模型干脆拒绝 <code>tool_choice</code> 的 <code>tool</code> 与 <code>any</code> 类型，所以提示词才是实际那根杠杆——而它作用不均：对 Haiku 执行模型有帮助，对 Sonnet 没有可测量的效果。</p>
+  <h3>顾问被限流了会怎样？</h3>
+  <p>它以 <code>too_many_requests</code> 出现在工具结果里，执行模型在没有建议的情况下继续；请求仍然成功。执行侧的限流不一样——那会以 HTTP 429 让整个请求失败。</p>
+  <h3>它在 Managed Agents 里能用吗？</h3>
+  <p>能，在智能体的 <code>multiagent</code> 块里设 <code>advisor</code>，但没有 Messages API 所暴露的 <code>max_uses</code> 与 <code>max_tokens</code> 选项。如果你依赖这两道上限中的任一道，这个差别就要紧。</p>
+  <h3>我们该在一个对延迟敏感的界面上打开它吗？</h3>
+  <p>要小心。子推理不走流式，而执行模型的流会在它运行期间暂停、只剩周期性保活，所以你需要在界面上安排一个显式的等待状态。在语音上，你需要为那段空白提供口头掩护。</p>
+</section>
+
+<section>
+  <h2>延伸阅读</h2>
+  <h3>本站：</h3>
+  <ul>
+    <li><a href="/zh/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">为推理 token 记账</a>——账单与日志之间同一个形状的缝。</li>
+    <li><a href="/zh/operations/agentops/cost-control-in-the-loop">环内成本控制</a>——为何逐次调用的限制不是预算。</li>
+    <li><a href="/zh/concepts/model-routing">模型路由</a>——按请求挑模型，以及顾问模式改变了其中什么。</li>
+    <li><a href="/zh/deep-dives/multi-agent-systems/delegating-to-a-weaker-model">委派给更弱的模型</a>——同一道阶梯，反方向走。</li>
+    <li><a href="/zh/playbooks/agent-ux-and-human-interaction/waiting-and-latency-ux">等待与延迟 UX</a>——在一段静默间隔里该给用户看什么。</li>
+  </ul>
+  <h3>来源：</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool">Advisor tool——Claude API 文档</a>——参数、计价、延迟、错误与模型配对。</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference">Tool reference</a>——这个工具的 <code>type</code> 字符串与 beta 头，与其他 server tool 并列。</li>
+  </ul>
+</section>

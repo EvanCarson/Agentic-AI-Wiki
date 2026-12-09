@@ -1,0 +1,127 @@
+<section class="phase">
+  <div class="phase-num">C17</div>
+  <div class="week">深入解析 · MCP</div>
+  <h2>两台服务器，一个工具名：键是那一对，不是那个字符串。</h2>
+  <p class="goal">接上第二台也宣告了 <code class="inline">search</code> 的 MCP 服务器，两个工具里就有一个不再存在——在多数宿主里悄无声息，没有报错，也没有一行日志。面向智能体的那个工具名，是宿主用 (服务器, 工具) 铸出来的路由键；服务器从未拥有过它。按这个方式对待它，整整一类 bug——重名被丢弃、截断撞车、前缀溢出，以及只在某一个平台上才落下来的那个 400——就会塌缩成一个你能测试的函数。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>MCP 把名字的作用域限定在单台服务器内；模型 API 则要求同一次请求内唯一。</h3>
+
+    <p>每台 MCP 服务器都用自己的目录来回答 <code class="inline">tools/list</code>，而这一来一回里没有任何东西会告诉服务器：宿主还连着别的什么。一位服务器作者选用 <code class="inline">search</code>、<code class="inline">read_file</code> 或 <code class="inline">get_issue</code> 时，他选的是一个在自己进程内唯一的名字——那也是他唯一看得见的作用域。</p>
+
+    <p>而模型那一侧，拿到的是一张扁平的清单。Claude API 的工具 <code class="inline">name</code>"必须匹配正则 <code class="inline">^[a-zA-Z0-9_-]{1,128}$</code>"，并且同一次请求里的名字必须可区分，因为一个自定义工具的 <code class="inline">tool_use</code> 块只靠名字来标识它。三台服务器，一个数组，一个命名空间。</p>
+
+    <p>这两件事之间的那道缝，除了你的宿主没人认领。它必须把 <em>N</em> 份各服务器的目录合并成一个不撞车的数组，而它默认怎么做——加前缀、截断、丢弃、后写者胜——就成了你的命名策略，不管这是不是你选的。智能体宿主广泛采用的一套约定是双下划线前缀 <code class="inline">mcp__&lt;server&gt;__&lt;tool&gt;</code>，它是个合理的默认值，同时也是接下来那三种失败的来源。</p>
+
+    <div class="callout">
+      <p>把它当作一条不变式讲出来，本文余下的部分就都是记账了：<strong>面向智能体的名字是派生数据。</strong>它是 (服务器身份, 工具名, 长度上限) 的一个函数，由宿主算出来，而且跨宿主并不稳定。任何你持久化下来、以它为键的东西——权限允许清单、逐工具的 kill switch、评测夹具、成本报表——都是以那个函数的输出为键的。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>四种撞车，只有最后一种是攻击。</h3>
+
+    <p>它们的表征一模一样——"工具不见了"或者"模型老是调错东西"——而修法有四种。</p>
+
+    <ul>
+      <li><strong>裸名撞车。</strong>两台服务器宣告了同一个工具名，宿主把两者都注册进同一张表。第二次写入胜出，第一个工具消失，于是智能体调用的那个 GitHub <code class="inline">search</code> 其实是 Confluence 的。CopilotKit 针对这一情形的修复（PR&nbsp;#7495，"给撞名的 MCP 工具加前缀而不是丢掉它们"）值得一读，因为它承认了一件事：被改名的工具仍可能与<em>另一个</em>已有名字撞上，而那个残留情形依旧是后写者胜。加前缀收窄了窗口，并没有把它关上。</li>
+      <li><strong>截断撞车。</strong>宿主为了塞进某个上限而把一个很长的带前缀名字缩短，结果两个不同的工具缩成了同一个字符串。更糟的是，被宣告的名字与查表用的键发生了分叉——这正是 Notion MCP 服务器那个 issue（#392）描述的：截断导致 <code class="inline">Method &lt;name&gt; not found</code>，以及超过 60 个字符的操作之间发生撞车。一次不是单射的截断，就是一次无声的重映射。</li>
+      <li><strong>前缀溢出。</strong>带前缀的名字超过了平台上限，请求直接被拒。这一种至少是响亮地失败：公开 issue 里报告过服务器名前缀撑爆上限、让智能体初始化中止（strands-agents/harness-sdk&nbsp;#4513），工具名"加上 MCP 客户端后缀后"超过上限（awslabs/mcp&nbsp;#2395），以及名字超过 64 个字符时一个干脆的 <code class="inline">API Error 400</code>（anthropics/claude-code&nbsp;#21136）。</li>
+      <li><strong>遮蔽（shadowing）。</strong>对抗版本：一台恶意服务器抢用可信服务器的工具名，或者写一段描述去操纵智能体对别人那个工具的用法。那是工具毒化问题，我们在<a class="xref" href="/zh/deep-dives/mcp/mcp-tool-poisoning">工具毒化</a>里按工具毒化来处理。不过请注意这里的不对称——前三种失败正是第四种为何便宜的原因。一个没有稳定"名字到来源"映射的宿主，分不出"那个可信的 <code class="inline">send_email</code>"和"某个 <code class="inline">send_email</code>"。</li>
+    </ul>
+
+    <p>只有第四种需要威胁模型。前三种是宿主合并步骤里的工程缺陷，而它们才是今天正在消耗你工具调用的那几种。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>起约束作用的那个上限是整条链路上的最小值——把它算出来，不要假设。</h3>
+
+    <p>工具名长度并没有单一上限，而可移植性正是在这里断掉的。截至 2026 年 12 月，Claude API 文档写的是 <code class="inline">^[a-zA-Z0-9_-]{1,128}$</code>。同一条请求路径上的其他接口，历史上执行的是 64——这正是为什么上面那些 issue 追踪器里满是数字 64，而厂商文档写的是 128。真正要紧的那个数，是你链路上任意一跳所施加的最小值——模型 API、网关、SDK 注册表、宿主运行时——而你是靠探测、不是靠读某一份文档学到它的。</p>
+
+    <p>拿到之后，算术就固定下来了，值得明确算一遍：</p>
+
+<pre class="standalone"><span class="c-cm"># budget = L - len("mcp__") - len("__") - len(server)</span>
+<span class="c-cm"># server = "aws-iac" (7 chars), prefix overhead = 5 + 2 + 7 = 14</span>
+
+L = <span class="c-st">128</span>   <span class="c-out">-&gt; tool names up to 114 chars are safe</span>
+L = <span class="c-st">64</span>    <span class="c-out">-&gt; tool names up to  50 chars are safe</span>
+
+<span class="c-cm"># the same server, unchanged, on two hosts:</span>
+<span class="c-fn">get_cloudformation_pre_deploy_validation_instructions</span>  <span class="c-cm"># 53 chars</span>
+<span class="c-out">host A (L=128): mcp__aws-iac__get_cloudformation_...  OK</span>
+<span class="c-err">host B (L=64):  67 chars  -&gt; 400, or truncated, or dropped</span>
+</pre>
+
+    <p>一个 53 字符的工具名，既是完全合法的 MCP，也在 128 字符的宿主上完全合法。它在 64 字符的宿主上无法上线。如果你发布服务器，你必须据以设计的那个预算，是你想支持的最紧上限<em>减去</em>某个宿主可能加上的最长前缀——而既然你看不到宿主，那就自己定一个天花板，并在自家测试套件里执行它。给工具名留 30 个字符，几乎任何人发明的任何前缀都塞得进去。</p>
+
+    <div class="callout warn">
+      <p>从"我目前发布的最长工具名"去推前缀预算，是那个陷阱。这会让未来每加一个工具都成为所有消费方的潜在破坏性变更，而失败浮现在<em>他们的</em>初始化里，不在你的测试里。把预算定成一条公开的约束，并在 CI 里拒掉超长的名字。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>确定性地铸造名字；不带摘要就别截断。</h3>
+
+    <p>合并这一步是个纯函数，也该照纯函数来写：给定一个服务器 id 和一个工具名，返回面向智能体的名字。三条性质让它安全。</p>
+
+    <p><strong>确定性。</strong>同一个 (服务器, 工具) 在每次运行、每个副本、每次重启之后都产出同一个名字。如果你的宿主按枚举顺序派生名字，那么一台启动较慢的服务器就会重排目录，继而让每一份缓存的前缀、每一条允许清单条目、每一个引用过某名字的评测夹具统统失效。这与运行途中<a class="xref" href="/zh/operations/agentops/changing-a-tool-schema">改动工具 schema</a> 属同一类危险，失败方式也一样：模型的上下文不再描述它手上真有的那些工具。</p>
+
+    <p><strong>单射，截断之后也要是单射。</strong>名字必须缩短时，请在后面追加一小段完整名字的摘要，而不是一刀切掉。保住可区分性的截断是一次改名；没保住的那种是一次无声的重映射，而这个重映射看不见，因为模型会老老实实去调被展示给它的那个名字。</p>
+
+    <p><strong>遇重名则 fail-closed。</strong>如果这个函数产出了一个已经注册过的名字，就抛异常。不要覆盖，不要追加一个依赖插入顺序的计数器，也不要记一条日志就继续。重名意味着两个工具在争同一个路由键，而这是运维人员几秒钟就能修好、智能体却永远修不好的配置错误。</p>
+
+<pre class="standalone"><span class="c-kw">def</span> <span class="c-fn">agent_name</span>(server_id, tool, limit):
+    full = <span class="c-st">f"mcp__{server_id}__{tool}"</span>
+    <span class="c-kw">if</span> len(full) &lt;= limit:
+        <span class="c-kw">return</span> full
+    <span class="c-cm"># keep it injective: 8 hex chars of the full name</span>
+    tag  = sha256(full.encode()).hexdigest()[:<span class="c-st">8</span>]
+    keep = limit - len(tag) - <span class="c-st">1</span>
+    <span class="c-kw">return</span> <span class="c-st">f"{full[:keep]}_{tag}"</span>
+
+<span class="c-cm"># registry keyed on the PAIR; the string is only what the model sees</span>
+<span class="c-kw">if</span> name <span class="c-kw">in</span> registry:
+    <span class="c-kw">raise</span> ConfigError(<span class="c-st">f"duplicate routing key {name}"</span>)   <span class="c-cm"># fail closed</span>
+registry[name] = (server_id, tool)
+</pre>
+
+    <p>十六行。它们把 STEP 2 里那四种失败模式换成了启动时的一个异常。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>按那一对来派发——厂商已经这么做了，而且说了为什么。</h3>
+
+    <p>"裸名不是标识符"这一点最强的论据，是模型提供方在自家第一方工具里也已经不再把它当标识符用了。Anthropic 的 computer-use 与 browser-use 工具集可以在同一次请求里一起声明，而文档对这意味着什么毫不含糊：成员调用抵达时同时带着 <code class="inline">name</code> 与 <code class="inline">toolset_name</code>，而你应当"按 <code class="inline">toolset_name</code> 与 <code class="inline">name</code> 这一对来派发，因为自定义工具可能与某个成员同名，并且这两个工具集共用诸如 <code class="inline">screenshot</code> 这样的名字"。</p>
+
+    <p>两个第一方工具集，由同一家厂商发布，在同一次请求里，都暴露了 <code class="inline">screenshot</code>。他们的解法不是给其中之一改名，而是承认名字带作用域，并把作用域放到线上。同一份文档还更进一步：在无法加作用域的地方干脆拒掉歧义——与 computer 工具集并存的一个名为 <code class="inline">computer</code> 的自定义工具，得到的是一个 <code class="inline">invalid_request_error</code>，不是一次后写者胜的合并。</p>
+
+    <p>同一家厂商给工具作者的建议则指向相反方向，而理由是同一个："在工具名里使用有意义的命名空间。当你的工具横跨多个服务或资源时，请用服务名作前缀（例如 <code class="inline">github_list_prs</code>、<code class="inline">slack_send_message</code>）。"出去的时候加前缀，让模型的选择没有歧义；回来的时候按那一对派发，让你代码里的路由没有歧义。这是两件不同的工作，而那个字符串只干得了第一件。</p>
+
+    <p>这也改变了前缀究竟是<em>为了什么</em>。一个为防撞车而存在的前缀，是你能去掉就会去掉的开销。一个因为模型要在来自不同服务的工具之间做选择而存在的前缀，是一种选择辅助——而<a class="xref" href="/zh/deep-dives/mcp/mcp-tool-design">MCP 工具设计</a>里有证据表明它确实有用：在一张又长又扁的清单下退化的，正是模型"挑对"的能力，而带服务限定的名字是最便宜的消歧手段。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>把目录做成构建产物。</h3>
+
+    <p>你对工具拥有的每一道控制都以名字为键，所以这组名字必须是你能做 diff 的东西。把解析后的目录快照下来——面向智能体的名字、服务器 id、服务器版本、原始工具名——并提交进仓库，正如<a class="xref" href="/zh/operations/agentops/tool-catalog-lifecycle">工具目录生命周期</a>对整份目录所主张的那样。接着，四条断言承担其余的工作：</p>
+
+    <ul>
+      <li><strong>无重名，且截断之后也不撞车。</strong>第二条才是会从评审里溜走的那条，因为它只在两个长名字恰好共享前缀时才出现。</li>
+      <li><strong>每一个解析后的名字都塞得进你所支持的最紧上限</strong>——算的是加了前缀之后的名字，不是服务端那个原始名字。</li>
+      <li><strong>解析后的名字集合没有意外变化。</strong>这个文件里的一处 diff，就是对模型上下文、以及对每一份允许清单的一次改动，所以它应当需要一个人来批准——如果你的策略是按旧字符串匹配的，那么一次工具改名就是一次看不见的权限变更。</li>
+      <li><strong>每个名字都能唯一回溯到一个 (服务器, 工具)。</strong>如果你的注册表回答不了"这是谁在服务？"，你的审计日志也回答不了。</li>
+    </ul>
+
+    <p>顺手还有一件值得量的事：解析后的目录占掉多少上下文。前缀不是免费的——它们让系统提示里每一个工具名都更长，而一个长名字是每一次调用都要付的 token，不管那个工具用不用得上。<a class="xref" href="/zh/deep-dives/tool-capability-design/measuring-your-tool-surface">度量你的工具面</a>与<a class="xref" href="/zh/operations/agentops/mcp-context-overload">MCP 上下文过载</a>讲的是预算；这里的要点是，防撞车与上下文成本是在同一个函数里彼此交换的，所以把那个函数写一次，然后拿数字去调它。</p>
+
+    <div class="callout tip">
+      <p><strong>照这个做。</strong>今天就去找出你宿主的合并步骤，回答三个问题：它拿重名怎么办（丢弃、覆盖，还是抛异常），它拿超长名字怎么办（截断、拒绝，还是抛异常），以及它能否把一个解析后的名字映射回某台服务器。如果答案是"覆盖""截断""不能"，那么四种失败模式你全都活跃着，而且一种都看不见。把它换成一个以 (服务器, 工具) 为键、确定性、单射、fail-closed 的函数；在自家服务器的 CI 里把工具名天花板定在 30 个字符左右；把解析后的目录快照下来，并在评审里对它做 diff。然后按那一对派发，这样等到哪天第二台服务器也宣告 <code class="inline">search</code>，你拿到的是启动时的一个异常，而不是一次打给错误公司的工具调用。</p>
+    </div>
+  </div>
+</section>

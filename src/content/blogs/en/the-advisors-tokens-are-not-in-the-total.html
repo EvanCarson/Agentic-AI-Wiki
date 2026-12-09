@@ -1,0 +1,93 @@
+<p class="lede">Anthropic's advisor tool lets a cheap executor model stop mid-generation and ask a stronger model for a plan, inside one API request, with no client round trip — and the documentation states plainly that "top-level <code>usage</code> fields reflect executor tokens only. Advisor tokens are not rolled into the top-level totals." If your cost dashboard reads the top-level usage object, which almost every cost dashboard does, this feature is invisible to it while it spends at a frontier model's rate. That is one of five controls you already have that do not reach across the boundary.</p>
+
+<section>
+  <h2>What the tool does</h2>
+  <p>You declare it like a server tool — <code>type: "advisor_20260301"</code>, <code>name: "advisor"</code>, a required <code>model</code> for the advisor, behind the <code>advisor-tool-2026-03-01</code> beta header — and then the executor decides when to use it. There is no automatic trigger. When it fires, the executor emits a <code>server_tool_use</code> block with an empty input, Anthropic runs a separate inference on the advisor model server-side, and the advice comes back as a tool result the executor reads and continues from. In the docs' words, "the advisor reads the full conversation and produces a plan or course correction, and the executor continues with the task."</p>
+  <p>Two details about that sub-inference shape everything downstream. The advisor "runs under its own Anthropic-supplied system prompt and receives the executor's full transcript", and it "runs without tools and without context management". So it is not a sub-agent: it cannot act, cannot look anything up, and returns nothing but text. The intended fit is "long-horizon agentic workloads (coding agents, computer use, multistep research pipelines) where most turns are mechanical but having an excellent plan is crucial."</p>
+  <p>The pairing rule is capability-ordered: "the advisor must be Claude Sonnet 4.6 or a more capable model, and it must be at least as capable as the executor", with equal-capability models permitted to advise each other. And the economic claim is specific rather than magical — "advisor output is typically 400 to 700 text tokens, or 1,400 to 1,800 tokens total including thinking. The cost savings come from the advisor not generating your full final output."</p>
+  <div class="callout">
+    <p>That last sentence is the whole pitch and it is honest. You are not getting frontier intelligence at a cheap model's price. You are getting frontier <em>planning</em> at the price of 1,400–1,800 tokens, and paying cheap-model rates for the thousands of tokens of execution that follow. The docs decline to oversell it: "results are task-dependent. Evaluate on your own workload."</p>
+  </div>
+</section>
+
+<section>
+  <h2>The accounting boundary</h2>
+  <figure>
+    <img src="/blogs/the-advisors-tokens-are-not-in-the-total/arch-advisor-sub-inference.svg" alt="Inside one Messages API request, an executor model emits a server_tool_use block that triggers an advisor sub-inference on a more capable model, which returns advice text only. A usage.iterations array records one entry per inference while the response's top-level usage fields count executor tokens only." width="900" height="500" loading="lazy" />
+    <figcaption>Per-iteration billing, per-request reporting. The gap is where the surprise lives.</figcaption>
+  </figure>
+  <p>Billing is per iteration: "advisor calls run as a separate sub-inference billed at the advisor model's rates", and the breakdown arrives in <code>usage.iterations[]</code>, where entries of type <code>advisor_message</code> are billed at advisor rates and entries of type <code>message</code> at executor rates. The data is there. It is simply not in the field your code already reads.</p>
+  <p>This matters more than a missing field usually does, because of who initiates the spend. Every cost-control mechanism in the agent stack assumes the client decides what to call and at what rate: you pick the model, you set the budget, you count the calls. Here the <em>executor model</em> decides, at its own discretion, to run an inference on a more expensive model, and the decision and its billing both happen before your code sees a response. The docs even note the behavioural variation — "Opus executors typically call the advisor at an appropriate rate without additional prompting", while a plain-text nudge helps Haiku executors and "had no measurable effect" on Sonnet.</p>
+  <p>This is the same class of defect <a href="/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">accounting for reasoning tokens</a> describes — an invoice line with no matching object in your logs — with one difference that makes it worse. Reasoning tokens are at least billed at the model you chose. Advisor tokens are billed at a model your model chose.</p>
+</section>
+
+<section>
+  <h2>Four more controls that stop at the boundary</h2>
+  <figure>
+    <img src="/blogs/the-advisors-tokens-are-not-in-the-total/data-invisible-surfaces.svg" alt="Five control surfaces against whether they cover the executor inference, whether they cover the advisor sub-inference, and what must be added: usage totals, max_tokens, Priority Tier, call ceiling and stream progress." width="900" height="400" loading="lazy" />
+    <figcaption>Each row is a control you already configured, and a thing it does not reach.</figcaption>
+  </figure>
+  <h3>Your <code>max_tokens</code> does not bound it</h3>
+  <p>The request's top-level <code>max_tokens</code> "does not bound advisor sub-inference tokens." The advisor has its own <code>max_tokens</code> parameter with a minimum of 1024 and a recommended starting point of 2048; left unset it defaults to the advisor model's own output cap. If you have been sizing worst-case per-request cost from <code>max_tokens</code> — a standard and otherwise sound practice — that calculation now has a term in it you did not write.</p>
+  <h3>Your Priority Tier commitment does not extend</h3>
+  <p>"A Priority Tier commitment on the executor model does not extend to the advisor." Capacity commitments are per model, so a system engineered for guaranteed throughput on its executor is, at every advisor call, exposed to standard-tier capacity on a different and more contended model. The failure mode is already enumerated: an advisor rate limit "appears as <code>too_many_requests</code> inside the tool result", whereas an executor rate limit "fails the whole request with HTTP 429." One degrades, one stops — and only the second one looks like an outage.</p>
+  <h3>Your cap is per turn, not per conversation</h3>
+  <p><code>max_uses</code> caps advisor calls, but "the <code>max_uses</code> cap applies to a whole turn, and a turn can span several requests", and the tool "has no built-in conversation-level cap." For a long-running agent, per-turn is the wrong unit: a hundred-turn session with <code>max_uses: 3</code> has a ceiling of three hundred advisor calls, not three. The documented remedy is to count client-side and remove the tool from the request when you reach your ceiling — a client-side counter is the only conversation-level budget that exists. This is exactly the shape <a href="/operations/agentops/cost-control-in-the-loop">cost control in the loop</a> warns about: a per-call limit is not a budget.</p>
+  <h3>Your stream goes quiet</h3>
+  <p>The advisor sub-inference does not stream. "The executor's stream pauses while the advisor runs; then the full result arrives in a single event", beginning at the <code>content_block_stop</code> of the advisor's <code>server_tool_use</code> block, and during the pause "the stream is quiet except for standard SSE <code>ping</code> keepalives emitted roughly every 30 seconds." If you are rendering token-by-token output to a user, you now have a silent interval you must explain in the interface, which is the whole subject of <a href="/playbooks/agent-ux-and-human-interaction/waiting-and-latency-ux">waiting and latency UX</a>. On a voice surface it is worse: a gap with nothing but keepalives is the dead-air failure, and it needs verbal cover.</p>
+</section>
+
+<section>
+  <h2>The parts that are genuinely well-designed</h2>
+  <p>It would be unfair to catalogue the boundary problems without crediting the error semantics, which are better than most beta features ship with. Every advisor failure is contained: "the executor receives the error and continues without further advice. The request itself does not fail." The enumerated codes — <code>max_uses_exceeded</code>, <code>too_many_requests</code>, <code>overloaded</code>, <code>prompt_too_long</code>, <code>execution_time_exceeded</code>, <code>model_not_found</code>, <code>unavailable</code> — all arrive as tool results rather than exceptions. Advice is treated as an optional input, which is the correct default for a quality improvement.</p>
+  <p>Truncation is equally explicit: a capped result carries <code>stop_reason: "max_tokens"</code> and the advice text gets a visible notice in the form <code>[Advisor output truncated at max_tokens=2048.]</code>, so a reduced <code>max_tokens</code> degrades loudly rather than silently clipping a plan mid-sentence.</p>
+  <p>And the caching guidance comes with the break-even already computed, which is rarer than it should be: "the cache write costs more than the reads save when the advisor is called two or fewer times in each conversation. Caching breaks even at roughly three advisor calls and improves from there." One trap is flagged alongside it — using <code>clear_thinking</code> with a <code>keep</code> value other than <code>"all"</code> causes advisor-side cache misses, affecting cost rather than advice quality.</p>
+  <p>One sharp edge worth knowing before you plan to show users the advice: some advisor models return plaintext <code>advisor_result</code> and others return an encrypted <code>advisor_redacted_result</code>. "To read the advice text in your own responses, use an advisor that returns plaintext." If your product intends to display the plan, that constraint picks your advisor model for you — the same procurement-shaped problem as <a href="/deep-dives/reasoning-and-test-time-compute/reasoning-summaries-and-encrypted-traces">summaries and sealed blobs</a>.</p>
+</section>
+
+<section>
+  <h2>When to reach for it</h2>
+  <p>The docs give the two cases in their own words, and both are worth quoting because they point in opposite directions on cost. "You currently use Sonnet on complex tasks: add a higher-tier advisor. Opus keeps total cost similar or lower." And: "You currently use Haiku and want a step up in intelligence: add an Opus or Fable advisor. Expect higher cost than Haiku alone, but lower than switching the executor to a larger model."</p>
+  <p>So this is a <a href="/concepts/model-routing">routing</a> decision with a new axis. Classic routing picks one model per request and lives with it; the advisor pattern keeps the cheap model on the long mechanical stretch and buys the expensive model only for the planning moments. Against <a href="/deep-dives/multi-agent-systems/delegating-to-a-weaker-model">delegating to a weaker model</a>, which pushes work down the capability ladder, this pushes a narrow slice of judgement <em>up</em> it — and the fact that the advisor has no tools and no context management is what keeps that slice narrow.</p>
+  <p>The poor-fit list is equally clear: "single-turn Q&amp;A (nothing to plan), pure pass-through model pickers where your users already choose their own cost and quality tradeoff, or workloads where every turn genuinely requires the advisor model's full capability." That third one is the honest limit. If the task is hard all the way through, you want a better executor, not a consultant.</p>
+  <ul>
+    <li><strong>Before you enable it:</strong> normalise <code>usage.iterations[]</code> into your cost pipeline keyed on (model, iteration type), not the top-level totals. Doing this after the first invoice is doing it twice.</li>
+    <li><strong>Set <code>max_tokens</code> on the tool explicitly.</strong> 2048 is the documented starting point; leaving it unset inherits the advisor's own cap, which is not a number you chose.</li>
+    <li><strong>Add a conversation-level counter</strong> and drop the tool from the request at your ceiling. Per-turn <code>max_uses</code> is a rate limit, not a budget.</li>
+    <li><strong>Decide about the plaintext/encrypted split now</strong> if you ever intend to show the plan to a user or score it in an eval.</li>
+    <li><strong>Evaluate at matched total spend.</strong> Comparing executor-plus-advisor against the executor alone measures the advisor; comparing it against a frontier executor at the same total cost measures whether you should have just bought the better model.</li>
+  </ul>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Is the advisor tool the same as a sub-agent?</h3>
+  <p>No. The advisor runs without tools and without context management, and returns only text. It cannot act, retrieve or write anything — it reads the transcript and hands back a plan, which keeps its cost and its blast radius small.</p>
+  <h3>Why are advisor tokens excluded from the top-level usage?</h3>
+  <p>Because billing is per inference and the top-level fields describe the executor's inference. The full breakdown is in <code>usage.iterations[]</code>, with <code>advisor_message</code> entries at advisor rates and <code>message</code> entries at executor rates. The data is available; it is the default field that misleads.</p>
+  <h3>Can I force the executor to consult the advisor?</h3>
+  <p>Only on models that accept forced tool use, and not alongside manual extended thinking. Several current executors reject <code>tool_choice</code> types <code>tool</code> and <code>any</code> outright, so prompting is the practical lever — and it works unevenly, helping Haiku executors and having no measurable effect on Sonnet.</p>
+  <h3>What happens if the advisor is rate-limited?</h3>
+  <p>It arrives as <code>too_many_requests</code> inside the tool result and the executor continues without advice; the request still succeeds. An executor rate limit is different — that fails the whole request with HTTP 429.</p>
+  <h3>Does it work in Managed Agents?</h3>
+  <p>Yes, by setting <code>advisor</code> in the agent's <code>multiagent</code> block, but without the <code>max_uses</code> or <code>max_tokens</code> options the Messages API exposes. If you depend on either cap, that difference matters.</p>
+  <h3>Should we turn it on for a latency-sensitive surface?</h3>
+  <p>Carefully. The sub-inference does not stream and the executor's stream pauses for its duration with only periodic keepalives, so you need an explicit wait state in the interface. On voice, you need spoken cover for the gap.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">Accounting for reasoning tokens</a> — the same shape of gap between the invoice and the logs.</li>
+    <li><a href="/operations/agentops/cost-control-in-the-loop">Cost control in the loop</a> — why a per-call limit is not a budget.</li>
+    <li><a href="/concepts/model-routing">Model routing</a> — picking a model per request, and what the advisor pattern changes about that.</li>
+    <li><a href="/deep-dives/multi-agent-systems/delegating-to-a-weaker-model">Delegating to a weaker model</a> — the same ladder, travelled in the other direction.</li>
+    <li><a href="/playbooks/agent-ux-and-human-interaction/waiting-and-latency-ux">Waiting and latency UX</a> — what to show a user during a silent interval.</li>
+  </ul>
+  <h3>Sources:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool">Advisor tool — Claude API docs</a> — parameters, billing, latency, errors and model pairing.</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference">Tool reference</a> — the tool's <code>type</code> string and beta header alongside the other server tools.</li>
+  </ul>
+</section>
