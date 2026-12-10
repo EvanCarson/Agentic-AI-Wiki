@@ -1,0 +1,143 @@
+<p class="lede">Messages API 上的一次工具调用，现在可以挂着好几分钟，而 Claude 继续往下干活——而文档对「API 不替你做什么」说得异常直白：它「在等待期间不保持任何连接、不计任何超时、也不报告哪些调用还在运行。它只从对话里读取一次调用的状态。」最后那句话就是整个设计。你的对话记录从此是任务登记表，而当一个任务躺在里面时，你原本用来把对话记录压小的那些机制，几乎全都不能用了。</p>
+
+<section>
+  <h2>一眼看全</h2>
+  <p>异步工具于 2026 年 12 月 9 日在 Messages API 上发布，同日 Claude Managed Agents 里的同名功能进入 beta。让它跑起来需要三样东西，其中两样得你自己运维。</p>
+  <table>
+    <thead>
+      <tr><th>组成部分</th><th>它是什么</th><th>由谁运行</th><th>省掉它会怎样</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>status: "running"</code></td>
+        <td>一个回应了调用但并不结束它的 <code>tool_result</code> 块。其他任何 <code>tool_result</code> 都是终局结果，会关掉这次调用。</td>
+        <td>API 读它。</td>
+        <td>这次调用就是普通调用，照旧阻塞。</td>
+      </tr>
+      <tr>
+        <td><code>wait</code> 工具</td>
+        <td>当 Claude 在结果到来之前无事可做、无话可说时会调用的工具。</td>
+        <td><strong>由你声明，也由你应答。</strong></td>
+        <td>请求里带着 running 或迟到结果而它不可用时，返回 400。</td>
+      </tr>
+      <tr>
+        <td>在途调用登记表</td>
+        <td>哪些调用还开着、各自何时开始、各自对着哪个截止时间。</td>
+        <td><strong>全归你。</strong>没有任何端点会报告它。</td>
+        <td>什么都不报错。那份工作只是悄悄永远做不完。</td>
+      </tr>
+    </tbody>
+  </table>
+  <figure>
+    <img src="/blogs/the-job-queue-is-the-conversation/arch-async-call-lifecycle.svg" alt="你的应用与 Messages API 之间的一次时序。Claude 调用一个慢工具，应用立刻以 status 为 running 的 tool_result 作答，这让调用保持开启。随后 Claude 又调用了别的工具、调用了由应用声明的 wait 工具，最后收到一个迟到结果关掉了最初那次调用。全程没有连接被保持、没有超时被计量、也没有端点列出正在运行的调用。" width="900" height="500" loading="lazy" />
+    <figcaption>一次调用，多份结果。结束它的是第二份。</figcaption>
+  </figure>
+  <p>这套术语值得记下来，因为报错信息就用它。一次调用的<strong>首个结果</strong>是紧随该调用的那条 <code>user</code> 消息里的结果；<strong>迟到结果</strong>是同一次调用后来的任何结果。<strong>running 结果</strong>让调用保持开启，<strong>终局结果</strong>结束它，而本身又是 running 结果的迟到结果叫<strong>进度更新</strong>。</p>
+</section>
+
+<section>
+  <h2>API 对你的任务是刻意失忆的</h2>
+  <p>把那句设计声明再读一遍，因为它太容易被当成一条限制而略过，其实它就是架构本身：API「只从对话里读取一次调用的状态」。</p>
+  <p>不存在哪个任务 ID 不是 <code>tool_use_id</code>，没有列表端点，没有服务端时钟。如果你的进程在 <code>tu_1</code> 还开着时重启了，API 不会提醒你；它会心情愉快地继续一段「某次调用从上周二起一直在跑」的对话。如果你的工具崩了、永远给不出终局结果，也不会有任何超时——这一轮就是结束了，而下一次请求里会带着一个调用，它会一直开着，直到你把它关掉或者弃掉整段对话。这跟<a href="/operations/agentops/durable-state-and-resumability">持久状态与可恢复性</a>是同一笔交易，只不过这次那个持久存储是一个你还要为之支付输入 token 的消息数组。</p>
+  <p>所以要建的第一样东西不是异步工具，而是异步工具假定你早就有的那张表：每个开启中的 <code>tool_use_id</code> 一行，带开始时间、所属对话、一个由你自己执行的截止时间，以及一个幂等键，好让一段被重放的对话记录没法把活儿启动两次。<a href="/operations/agentops/idempotency-and-retries">幂等与重试</a>在这里不再只是卫生习惯，而成了那个让「同一份消息列表被重放三次」不至于把测试跑三遍的东西。</p>
+</section>
+
+<section>
+  <h2>只要有调用开着，让对话变小的一切都失效了</h2>
+  <figure>
+    <img src="/blogs/the-job-queue-is-the-conversation/data-feature-compatibility.svg" alt="五个 Messages API 功能与它们在异步工具下的状态、以及各自付出的代价构成的矩阵。批处理与按需压缩不可用，工具结果清理与消息线程受限可用，提示词缓存受支持但会被一次长等待拖没。" width="900" height="400" loading="lazy" />
+    <figcaption>不阻塞这个好处，是用上下文管理的选项换来的。</figcaption>
+  </figure>
+  <p>这一段会让只读了发布说明、没读别的的团队吃一惊。你在长程智能体运行里会伸手去拿的那些机制，有四个行为不一样了，而文档把每一个都明明白白列了出来。</p>
+  <h3>批处理不可用</h3>
+  <p>在批处理里，带着 wait 工具或 <code>status</code> 字段的请求「会以 <code>errored</code> 结果收场」。于是你最想凑在一起用的两个功能——那个会等慢活儿的智能体，和那条没人盯着的活儿便宜一半的通道——是互斥的。如果你的长程智能体运行一直吃着<a href="/concepts/batch-and-async-inference">批处理折扣</a>，那就是一个要拿来跟你买到的延迟放一起算的真实数字。</p>
+  <h3>按需压缩不可用，而且会一直不可用</h3>
+  <p><code>messages</code> 里任何位置有 running 或迟到结果时，设置了 <code>compaction</code> 的请求会返回 400——<em>「即使每一次调用都已经结束了」</em>。这个从句要读两遍。历史里任何位置的一次异步调用，会永久性地让这段对话失去按需<a href="/deep-dives/memory-and-context/context-compaction">压缩</a>的资格。按 token 阈值压缩仍然可用，但它自带一条规则：如果 <code>compaction</code> 块写下的那一刻还有调用在运行，你就必须保留该块之前的消息——同样是即使调用已经结束——否则那次调用再也接不了结果。</p>
+  <h3>工具结果清理拒绝清理异步那部分材料</h3>
+  <p>用 <code>clear_tool_uses_20250919</code> 做上下文编辑，会「把每一次异步调用及其所有结果都原地留下，即使该调用已经结束」。那个专职给膨胀的对话记录设上界的机制，偏偏不碰异步工具加进来的那些块。更糟的是文档记下的二阶效应是个缓存问题：因为异步调用的结果把提示词撑过了 <code>input_tokens</code> 触发线，每来一个普通结果就会让一个更早的结果被清掉，而每一次清理都让缓存失效。文档给的解法是把 <code>clear_at_least</code> 调高，让清理一批批地做——也就是说，你现在得照着工具的时延去调一个上下文编辑参数。</p>
+  <h3>消息线程会在你脚底下 404</h3>
+  <p>线程按设计就是短命的，所以「一次跑上几分钟的调用可以活得比线程更久，而带着它迟到结果的那次请求届时会返回 404 错误」。恢复的指引是从你自己那份副本把整段对话重放进一个新的 create 请求——也就是说，一个卖点是削减首 token 时间的功能，反过来逼着你本来就得完整保留一份本地对话记录。有两句话值得直接引用，因为它们决定你的客户端要写得多防御：这个 404「即使在你刚刚用过的线程上也可能发生」，而且「有些线程根本不接受迟到结果，而只有这个错误会告诉你」。</p>
+  <p>提示词缓存是四者里最温和的，也仍有一处锋利：「一次长过缓存生命期的等待会丢掉缓存。」文档给的绕法是在条目过期前把上一次请求以 <code>max_tokens: 0</code> 再发一遍——一次保活请求，唯一的用途是别让一个<a href="/concepts/prompt-caching">缓存条目</a>在构建跑着的时候死掉。</p>
+  <p>合起来看，这个规律是自洽的，不是随意的。一次开启的调用是一个承诺：对话前缀必须始终可被寻址；而每一个上下文管理功能的工作方式，恰恰是把那段前缀的一部分变得不可寻址。两者不能兼得，所以 API 选择拒绝这个组合，而不是悄悄丢掉你的工具结果。</p>
+</section>
+
+<section>
+  <h2>一次开启的调用是一个空位，别的输出可以填进去</h2>
+  <p>这项功能的安全页里有 Anthropic 就某个工具使用机制公开写下的最坦诚的一句话：当一次调用正在运行时，另一个工具输出里的文本「可能看起来像那次调用的结果，而 Claude 有时会把它当成真结果。API 无法阻止这件事，所以请为它做准备。」</p>
+  <p>这值得说清楚，因为它是一种新形状，不是对普通<a href="/operations/safety-and-security/prompt-injection">提示词注入</a>的复述。在同步循环里，一个伪造的工具结果必须跟同一条消息里正在到来的真结果竞争。而当一次调用开着的时候，没有真结果可竞争——有的是一个被声明出来、被挂住好几分钟的「这里将有一份结果」的预期，而这期间模型读到的任何文本都是候选。一个能往工单、邮件、构建日志或被抓取页面里塞文本的攻击者，不需要伪装成你的基础设施；他只需要写出你的智能体正等着听的那句话。厂商自己给的例子就是一封被精心做成退款批准样子的邮件，在真正的批准仍在走流程时，从另一个工具的输出里到达。</p>
+  <p>那是一个时长由你选定的<a href="/deep-dives/agent-security/time-of-check-to-time-of-use">检查时与使用时</a>窗口，而缓解措施还是那个老办法，只是从「可取」变成了「必须」：风险动作由你的代码来把关，而不是由模型对一份结果的理解来把关。文档给的模式值得照抄。一个 <code>issue_refund</code> 工具只收一个退款 ID；它背后的函数去一个「对话里的任何东西都写不进去」的存储里查这笔退款的批准，查不到就返回 <code>status: "failed"</code>；收款方和金额取自你自己那条退款记录，而不是模型给的参数。还有两条小规则一起同行——在承载第三方文本的那份结果里标明它的来源，以及嵌入前把 <code>&lt;</code> 和 <code>&gt;</code> 转义掉，除非 Claude 必须逐字节看到原文，比如它正在编辑的源代码。</p>
+</section>
+
+<section>
+  <h2>没人写过的那条 user 消息</h2>
+  <p>有一个后果值得单独立个小标题，因为它悄悄地推翻了几乎每个智能体都写进骨子里的一个假设。Claude 结束它那一轮之后，你的应用把迟到结果放进一条 <code>user</code> 消息里发出去——一条只含 <code>tool_result</code> 块、由你的运行时生成、全程没有任何人类在旁边的消息。文档说了那句显而易见的话：「用户没有写那条消息，所以不要把它算作对 Claude 下一次回应里某个风险调用的批准。」</p>
+  <p>生产里的每一套<a href="/concepts/instruction-hierarchy">指令层级</a>都把角色当作权限的代理：<code>system</code> 是你，<code>user</code> 是人，<code>tool_result</code> 是世界。异步工具引入了第四类，而它穿着第二类的衣服。如果你栈里任何一处把「来了一条 user 消息」当成存活或同意信号——一条批准启发式、一个空闲计时器、一个「人还在」的检查、一个在下一轮恢复的<a href="/playbooks/agent-ux-and-human-interaction/approval-and-confirmation-ux">确认</a>流程——它现在会被你自己的管道触发。上线前把这类地方审一遍，因为搞错了不会有任何报错。</p>
+  <p>结构化输出的交互有同样的味道：调用还在运行时 Claude 就可以结束这一轮，所以「一份 JSON 回应并不总是最终答案」。建议的做法是在你的 schema 里加一个说明工作是否已完成的字段，或者在把回应当作终局之前查一下你自己的登记表。无论哪种，判定「完成」的权威是你那张表，而不是回复的形状。</p>
+</section>
+
+<section>
+  <h2>什么时候该用它</h2>
+  <p>文档把线划在「分钟」上：异步工具是为「一次测试运行、一次构建，或另一套系统上的一个作业」而设的；而对几秒就返回的东西，「普通结果更简单，因为稍后再发结果通常要多花一次请求和一次回应」。这就是那个诚实的配重——不阻塞不是免费的，它是用往返次数买的。</p>
+  <table>
+    <thead>
+      <tr><th>情形</th><th>该用异步工具</th><th>该用别的</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>构建或测试套件，用户在看着</td><td>该用——这就是它要解决的那个场景，替代方案是一个转圈圈</td><td>—</td></tr>
+      <tr><td>约 10 秒内返回的工具</td><td>不该</td><td>普通结果；你会为了省零而多付一次往返</td></tr>
+      <tr><td>通宵的批量活儿，没人盯着</td><td>不该——批处理会拒绝这个请求</td><td><a href="/operations/agentops/bulk-and-backfill-runs">批处理，配一个对话之外的队列</a></td></tr>
+      <tr><td>必须扛过一次部署或崩溃的工作</td><td>只有在旁边配上你自己的持久登记表时</td><td><a href="/deep-dives/architectures-and-patterns/durable-execution-langgraph-plus-temporal">一个持久执行运行时</a></td></tr>
+      <tr><td>结果会授权动钱或部署的工具</td><td>只有在检查在你代码里、取值来自你记录时</td><td>—</td></tr>
+      <tr><td>服务端工具、MCP connector 调用，或 Claude 跑的代码</td><td>做不到——那些调用不能异步</td><td>用终局结果回答它们</td></tr>
+    </tbody>
+  </table>
+  <p>有一个起飞前检查项能替你省下一次莫名其妙的 400：<code>fallbacks</code> 列表里的每一个模型自己都必须支持异步工具，客户端侧的回退也算，advisor 工具的模型同样如此。你可以在代码里从 Models API 读 <code>capabilities.async_tools.supported</code> 来查一个模型，而不是硬编一份会过期的名单。</p>
+</section>
+
+<section>
+  <h2>该拿它怎么办</h2>
+  <ul>
+    <li><strong>先建登记表，再建工具。</strong>每个开启中的 <code>tool_use_id</code> 一行：开始时间、所属对话、你自己的截止时间、幂等键、终态。这些 API 一样都不会告诉你。</li>
+    <li><strong>在第一次请求里就声明 <code>wait</code> 工具。</strong>后加它会改变 <code>tools</code>，这会让提示词缓存失效；而在消息线程上，这会迫使你重放，因为 continue 请求发不了 <code>tools</code>。</li>
+    <li><strong>上下文策略要提前定。</strong>一次异步调用会让这段对话终生失去按需压缩。如果你本来指望它，就在第一个 <code>status: "running"</code> 上线之前定好要哪个。</li>
+    <li><strong>把「拿角色当权限」的地方 grep 出来。</strong>凡是你的代码把「来了一条 <code>user</code> 消息」读作同意、在场或计时器重置的地方，它现在读的是你自己的运行时。</li>
+    <li><strong>让每个风险工具只收一个 ID。</strong>不收金额、不收收款方、不收 URL。那次查表才是控制，也是伪造结果落进那个空位时唯一还站得住的东西。</li>
+  </ul>
+  <p>更大的那个点跟某一家厂商无关。我们花了两年把智能体状态从应用里搬进对话记录，因为模型条件化的对象是对话记录，而别的一切都是模型看不见的谎。异步工具把这个逻辑推到了尽头：队列在消息里，因为别处都不权威。这是个自洽的选择，而它意味着对话不再是一份「发生过什么」的日志。它是活的运行状态，需要你给任何其他「装着几分钟未完工作的队列」同样的照料——一个时钟、一个归属、一个截止时间、一个幂等键。</p>
+</section>
+
+<section class="faq">
+  <h2>常见问题</h2>
+  <h3>异步工具能让一次工具调用活得比 HTTP 请求更久吗？</h3>
+  <p>能，而这正是重点：调用运行期间 API 不保持任何连接。请求正常完成，调用在消息历史里保持开启，而你在稍后某次请求里、在活儿干完的时候把它的结果发过去。</p>
+  <h3><code>wait</code> 工具是谁实现的？</h3>
+  <p>你。它就是一个由你的应用声明、也由你的应用应答的普通工具；当 Claude 在结果到来之前无事可做、无话可说时会调用它。服务端不会代你阻塞或睡眠。</p>
+  <h3>如果一个工具永远不返回会怎样？</h3>
+  <p>什么也不会发生，而这正是危险所在。API 不计超时、也不列出正在运行的调用，所以一次被弃掉的调用就那样一直开在对话记录里。请执行你自己的截止时间，到期就用一个失败结果把调用关掉。</p>
+  <h3>能把异步工具和批处理凑一起省钱吗？</h3>
+  <p>不能。在批处理里，带 wait 工具或 <code>status</code> 字段的请求会以 <code>errored</code> 结果收场。延迟这个好处和批处理折扣，二选一。</p>
+  <h3>一次异步调用会让我以后没法压缩这段对话吗？</h3>
+  <p>按需压缩会，而且是对那段对话永久性的，即使每一次调用都已经结束。按 token 阈值压缩仍然可用，但如果 <code>compaction</code> 块那一刻有调用在运行，你必须保留该块之前的消息。</p>
+  <h3>迟到结果能被伪造吗？</h3>
+  <p>只控制内容的攻击者伪造不了请求里的结果块，但同样的效果可以换条路达成：调用开着的时候，另一个工具输出里的文本可能被误当成那次调用的结果。文档明说 API 无法阻止这件事，所以执行必须住在你的代码里。</p>
+</section>
+
+<section>
+  <h2>延伸阅读</h2>
+  <h3>本站：</h3>
+  <ul>
+    <li><a href="/zh/deep-dives/architectures-and-patterns/react-pattern">ReAct——交错进行推理与行动</a>——一次开启的调用对这个循环的核心不变式做了什么。</li>
+    <li><a href="/zh/deep-dives/mcp/mcp-tasks-and-long-running-work">MCP 任务与长时工作</a>——同一个问题在协议层、带服务端状态的解法。</li>
+    <li><a href="/zh/operations/agentops/idempotency-and-retries">幂等与重试</a>——为什么被重放的对话记录绝不能把作业启动两次。</li>
+    <li><a href="/zh/operations/agentops/timeouts-and-deadline-budgets">超时与截止时间预算</a>——那个现在完全归你的时钟。</li>
+    <li><a href="/zh/deep-dives/agent-security/time-of-check-to-time-of-use">检查时到使用时</a>——一次开启的调用故意挂住的那个窗口。</li>
+    <li><a href="/zh/concepts/context-taint-tracking">上下文污点追踪</a>——把溯源带在数据本身上，而不是信任它所在的位置。</li>
+  </ul>
+  <h3>来源：</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools">Async tools</a>——功能概览、术语与可用性矩阵。</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools-with-other-features">Async tools with other features</a>——上文引用的兼容性表。</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-async-tool-output-safely">Handle async tool output safely</a>——伪造结果的风险与那套执行模式。</li>
+    <li><a href="https://platform.claude.com/docs/en/release-notes/api">Claude API release notes</a>——2026 年 12 月 9 日关于 Messages API 与 Managed Agents 异步工具的条目。</li>
+  </ul>
+</section>
