@@ -1,0 +1,116 @@
+<p class="lede">Permission policies came to custom tools in Claude Managed Agents on 9 December 2026, and the same release made the API report <code>always_allow</code> on any custom tool that has no policy. Both halves matter, and the second is the one to read twice: the tools you wrote yourself default to running with no check at all, and the word <code>deny</code> means something weaker on your side of the boundary than it does on Anthropic's. On their tools it stops the call. On yours it is a value in an event that your code has to agree to honour.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>There are three policy values, and they apply across the agent toolset, MCP toolsets and — new this week — custom tools.</p>
+  <table>
+    <thead>
+      <tr><th>Policy</th><th>What the server does</th><th>What you do</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>auto</code></td>
+        <td>Evaluates each call and returns allow, deny, or ask.</td>
+        <td>Branch on the outcome. Nothing to configure per call.</td>
+      </tr>
+      <tr>
+        <td><code>always_ask</code></td>
+        <td>Pauses every call for a confirmation.</td>
+        <td>Approve or deny each one.</td>
+      </tr>
+      <tr>
+        <td><code>always_allow</code></td>
+        <td>Nothing. The call runs with no check.</td>
+        <td>Nothing — which is the problem when this is the default.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>On Anthropic-hosted Managed Agents, <code>auto</code>'s checks are not billed, which removes the usual excuse for leaving a risky toolset wide open.</p>
+</section>
+
+<section>
+  <h2>The defaults are the inverse of what you would choose</h2>
+  <figure>
+    <img src="/blogs/a-deny-is-a-value-not-a-block/data-policy-defaults.svg" alt="Matrix of three toolset types against their default permission policy on the Claude API, their default on Amazon Bedrock, and which party blocks a denied call. The agent toolset and custom tools default to always_allow on the Claude API, MCP toolsets default to always_ask, and on Amazon Bedrock a toolset sent with no policy gets auto instead." width="900" height="400" loading="lazy" />
+    <figcaption>The tools you reviewed get the permissive default; the ones you did not get the strict one.</figcaption>
+  </figure>
+  <p>On the Claude API the defaults are stated plainly: the agent toolset and custom tools default to <code>always_allow</code>, and MCP toolsets default to <code>always_ask</code>. No toolset uses <code>auto</code> by default.</p>
+  <p>Read as a security posture that is exactly backwards from how teams reason about risk — and exactly right from how a platform must reason about trust. An MCP server is somebody else's code, so the platform assumes nothing. Your custom tools and the built-in agent toolset are, from the platform's point of view, things you chose and configured, so it assumes you meant it. The gap between those two readings is where the accidents live: the tool with the widest blast radius in most deployments is a custom one, written in-house, wrapping an internal API that has no second authorisation layer behind it, and it is the one that ships with no check unless you say otherwise.</p>
+  <p>This is the <a href="/concepts/auto-approval-and-allowlists">auto-approval</a> problem arriving as a default rather than as a decision. Nothing in the API asks you to confirm that <code>always_allow</code> is what you want for a tool that moves money; the field is simply absent, and absence resolves to permissive.</p>
+</section>
+
+<section>
+  <h2>The default is a property of the platform, not of the agent</h2>
+  <p>Here is the detail most likely to produce a surprise in production. On Amazon Bedrock, an agent toolset or MCP toolset "that a request sends with no permission policy gets <code>auto</code>, or <code>always_ask</code> where <code>auto</code> isn't available."</p>
+  <p>So the same agent definition — the same <code>agent.md</code>, the same JSON, the same thing in your repository — has a different permission posture depending on which platform it is applied to. A toolset you left unspecified is unchecked on the Claude API and server-evaluated on Bedrock. That is not a bug in either place; it is two reasonable house rules applied to the same ambiguous input. But it means a portable agent definition is not a portable control, and that a security review performed against one deployment does not transfer to the other.</p>
+  <p>The remedy is boring and worth doing anyway: write the policy explicitly on every toolset and every custom tool, including where it matches the default. A default you depend on and never state is a default that can change — by a platform migration, by a vendor's house rules, or by a release note you did not read — without any diff in your own repository to review. The same reasoning applies to <a href="/operations/agentops/unpinned-vendor-defaults">unpinned vendor defaults</a> generally, and permission policy is the highest-stakes instance of it.</p>
+</section>
+
+<section>
+  <h2>On your side of the line, enforcement is a code path</h2>
+  <figure>
+    <img src="/blogs/a-deny-is-a-value-not-a-block/arch-enforcement-path.svg" alt="Two lanes. In the upper lane the agent toolset and MCP toolsets are run by Anthropic's server, so a denial stops the call and the client cannot override it. In the lower lane custom tools are run by your own application, so the server only reports an evaluated_permission value of allow, ask or deny and your code must honour it." width="900" height="500" loading="lazy" />
+    <figcaption>Same three words. One lane enforces them; the other reports them.</figcaption>
+  </figure>
+  <p>For a tool Anthropic runs, a denial under <code>auto</code> is final: the agent receives an error result with the content <code>Permission to use {tool_name} has been denied.</code> and <code>is_error</code> set to <code>true</code>, the session keeps running, and — the documentation's words — "your client cannot override the denial." That is a reference monitor in the proper sense: the decision point and the execution point are the same component.</p>
+  <p>For a custom tool they are not. Your application runs the tool, so the server's decision reaches you as a field. Every <code>agent.custom_tool_use</code> event carries <code>evaluated_permission</code>, one of <code>"allow"</code>, <code>"ask"</code> or <code>"deny"</code>, plus an <code>evaluation</code> object naming the policy that produced it and, under <code>auto</code>, a <code>reason_code</code>. The instruction is explicit: check the value "on each call before you run it" — run on <code>allow</code>, get an approval first on <code>ask</code>, skip on <code>deny</code>.</p>
+  <p>Which means three independent things have to agree before a custom-tool policy means anything. The server has to evaluate the call. Your application has to branch on the result. And whatever actually executes the tool has to be recent enough to know the field exists — the docs warn that "older tool runners and environment workers can run denied calls too, so update to the latest SDK version first," and name the versions that handle it for you: Python SDK 2.16.0, TypeScript 1.16.0, Go 2.17.0 and later. A policy set on a tool executed by a pinned older runner is a policy that is logged and ignored. It will look correct in your agent configuration and in the event stream, and the call will run.</p>
+  <p>This is the <a href="/concepts/reference-monitor">reference monitor</a> distinction made concrete, and it is not a criticism of the design — a platform cannot block code it does not execute. It is a statement about where the control lives in <em>your</em> system. If you take one thing from this release, make it this: for custom tools, the permission policy is a recommendation channel, and your tool runner is the enforcement point. Test it the way you would test an authorisation check, with a case that asserts a <code>deny</code> did not execute.</p>
+</section>
+
+<section>
+  <h2>Two more edges worth knowing before you roll it out</h2>
+  <h3><code>auto</code> on a custom tool judges your prose</h3>
+  <p>Under <code>auto</code> the server's evaluation "considers context such as the tool, the call's input, the agent's earlier calls, and your intent" — and for a custom tool specifically, "the server relies on the tool's name and description, so describe what the tool changes." That is a real instruction with a real consequence: the string you wrote for the model to read is now also the string the policy engine reads. A tool called <code>update_record</code> whose description says "updates a record" has told the evaluator nothing about whether it issues refunds. Writing descriptions that name the side effect is suddenly a security task as well as a <a href="/deep-dives/tool-capability-design/tool-schemas-and-contracts">tool-design</a> one.</p>
+  <p>The second-order effect is that <code>auto</code> is contextual by construction: "the server can treat two calls to the same tool differently." That is the right behaviour for a risk check and an awkward one for a test suite, because the same call is not guaranteed the same verdict twice. If you gate a CI pipeline on an agent run, a flake in that pipeline may be a policy decision rather than a bug — log <code>evaluated_permission</code> and <code>reason_code</code> into your traces so you can tell the difference.</p>
+  <h3>A running session keeps the policy it was born with</h3>
+  <p>Policies are set in the agent's <code>tools</code> configuration at creation and can be changed by updating the agent, but "running sessions keep the toolset configuration you created them with. Updates apply to sessions created afterwards." Changing an existing session needs a separate session-level update.</p>
+  <p>For short sessions that is a non-event. For the long-lived kind — a background coding agent, an operator assistant left open all day — it means tightening a policy does not tighten the sessions currently running under the old one. If your incident response for "that tool is too dangerous" is to update the agent, you have scheduled a fix for tomorrow's sessions and done nothing about today's. Pair it with a real <a href="/operations/agentops/kill-switches">kill switch</a>, and know which of your sessions are old enough to predate the change.</p>
+</section>
+
+<section>
+  <h2>What to do with this</h2>
+  <ul>
+    <li><strong>Write every policy explicitly.</strong> Including the ones that match the default, and including on custom tools. The default is permissive on the Claude API and different on Bedrock; neither should be inferred from an absent field.</li>
+    <li><strong>Assert a <code>deny</code> does not execute.</strong> One test, in the layer that runs your tools. It is the only thing that distinguishes a configured policy from an enforced one.</li>
+    <li><strong>Update the runner before you set the policy.</strong> The docs put it in that order for a reason: an old tool runner will run denied calls, and setting the policy first gives you a false sense that it is live.</li>
+    <li><strong>Rewrite tool descriptions to name the side effect.</strong> Under <code>auto</code> they are the evaluator's only input for a custom tool. "Updates a record" and "issues a refund to the customer's card" get different verdicts, as they should.</li>
+    <li><strong>Log the verdict, not just the call.</strong> <code>evaluated_permission</code>, <code>evaluation.type</code> and <code>reason_code</code> on every tool-use event. Without them you cannot answer "was this allowed, and by what?" after the fact.</li>
+  </ul>
+  <p>The pattern this release belongs to is the good one — express a constraint as a property of the capability, evaluated by the runtime, reported on the wire, rather than as a sentence in a system prompt. It works. The thing to be clear-eyed about is that a reported constraint and an enforced constraint look identical in your configuration, in your dashboards and in your audit log. They differ only in whether some code you own remembered to stop. For the tools Anthropic runs, that code is theirs. For the tools you wrote, it is yours, and the default is to run.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>What is the default permission policy for a custom tool?</h3>
+  <p><code>always_allow</code> on the Claude API — the call runs with no check. Since 9 December 2026 the API reports this explicitly on custom tools that carry no policy, so it is now visible in responses rather than merely implied.</p>
+  <h3>Does a <code>deny</code> stop a custom tool from running?</h3>
+  <p>Not on its own. Your application runs custom tools, so a denial arrives as the <code>evaluated_permission</code> value on the tool-use event and your code must skip the call. For the agent toolset and MCP toolsets, which the server runs, a denial is enforced and the client cannot override it.</p>
+  <h3>Why do MCP toolsets default to <code>always_ask</code> but my own tools do not?</h3>
+  <p>Because the platform treats third-party code as untrusted and your own configuration as deliberate. It is a defensible default and the opposite of most teams' risk ordering, which is why writing the policy out explicitly is worth the keystrokes.</p>
+  <h3>Is <code>auto</code> deterministic?</h3>
+  <p>No. The evaluation takes the call's input, the agent's earlier calls and your stated intent into account, and the documentation says the server can treat two calls to the same tool differently. Record the verdict and its <code>reason_code</code> if anything downstream depends on it.</p>
+  <h3>Does changing a policy affect sessions already running?</h3>
+  <p>No. Running sessions keep the toolset configuration they were created with; an update applies to sessions created afterwards. Changing a live session requires updating that session's tools.</p>
+  <h3>Do the <code>auto</code> checks cost tokens?</h3>
+  <p>On Anthropic-hosted Managed Agents, no — the documentation states that <code>auto</code>'s checks are not billed there. Permission policies as a whole are in beta behind the <code>managed-agents-2026-04-01</code> header, and Managed Agents sessions are not eligible for zero data retention or HIPAA.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/concepts/reference-monitor">Reference monitor</a> — why the decision point and the execution point have to be the same component.</li>
+    <li><a href="/concepts/auto-approval-and-allowlists">Auto-approval and allowlists</a> — the general shape of a permissive default.</li>
+    <li><a href="/operations/governance-compliance/policy-enforcement">Policy enforcement and controls</a> — where to put a check that a prompt cannot move.</li>
+    <li><a href="/operations/agentops/unpinned-vendor-defaults">Unpinned vendor defaults</a> — the class of bug a stated default prevents.</li>
+    <li><a href="/operations/safety-and-security/risk-scored-permissions">Risk-scored permissions</a> — what an <code>auto</code>-style evaluator is doing, and its limits.</li>
+    <li><a href="/concepts/fail-closed-and-fail-open">Fail closed and fail open</a> — which way an unread field should resolve.</li>
+  </ul>
+  <h3>Sources:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/managed-agents/permission-policies">Permission policies</a> — policy values, defaults, the <code>auto</code> outcomes, <code>evaluated_permission</code>, and the custom-tool guidance.</li>
+    <li><a href="https://platform.claude.com/docs/en/release-notes/api">Claude API release notes</a> — the 9 December 2026 entry adding permission policies to custom tools.</li>
+    <li><a href="https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock">Claude in Amazon Bedrock</a> — the differing permission-policy defaults on that platform.</li>
+  </ul>
+</section>

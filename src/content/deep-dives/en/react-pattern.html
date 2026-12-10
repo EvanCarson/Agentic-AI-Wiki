@@ -2,28 +2,75 @@
   <div class="phase-num">D2</div>
   <div class="week">Deep Dive · Architectures &amp; Patterns</div>
   <h2>ReAct — interleaving reasoning and acting.</h2>
-  <p class="goal">ReAct is the workhorse of production agents: a <a class="xref" href="/concepts/the-agent-loop">loop</a> where the model alternates between thinking and calling tools, each tool result reshaping the next thought. This essay covers the actual control flow, why interleaving beats reason-then-act, and the failure modes that bite at scale.</p>
+  <p class="goal">The ablation that made ReAct famous — delete the thought and accuracy falls — now describes a decision you make in configuration rather than in a prompt, and on at least one popular setting the model may skip the thought on its own. Your loop can be ReAct in shape and act-only in substance, silently, per step, with nothing in your trace to say so. This essay is about the three settings that decide which one you shipped, and what each costs.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>The core idea: thought and action share one trajectory.</h3>
+    <h3>What the 2022 paper claimed, and the half of it that still holds.</h3>
 
-    <p>ReAct, from Yao et al. (2022), synergizes <em>reasoning</em> (chain-of-thought) and <em>acting</em> (tool calls / environment interaction) in a single interleaved stream. The model emits a thought, then an action, observes the result, emits the next thought conditioned on that observation, and repeats until it decides to answer. The key insight is that reasoning and acting reinforce each other: reasoning decides which action to take and how to interpret messy results; actions inject external facts that correct the reasoning before it compounds into a hallucination.</p>
+    <p>ReAct, from Yao et al. (<a class="xref" href="https://arxiv.org/abs/2210.03629">arXiv:2210.03629</a>, ICLR 2023), interleaves <em>reasoning</em> and <em>acting</em> in one trajectory: the model emits a thought, then an action, observes a result, emits the next thought conditioned on that observation, and repeats until it answers. The paper's argument was that the two halves repair each other. Reasoning decides which action to take and how to read a messy result; actions inject external facts that correct the reasoning before it compounds into a hallucination. Both of its ablations mattered: remove the acting and the model confabulates, remove the reasoning and the model cannot decompose a question or recover from an irrelevant result.</p>
 
-    <p>Contrast the two failure modes ReAct sits between. Pure chain-of-thought reasons fluently but is untethered — it confidently invents facts. Pure act-only loops (call a tool, call another) ground every step in reality but cannot decompose a hard question or recover from an irrelevant result. Interleaving gets grounding <em>and</em> deliberation in one trajectory.</p>
+    <p>That claim about the <em>structure</em> has held up. It is the reason a tool-use loop beats both a single long chain of thought and a scripted sequence of API calls on open-ended work. What has not held up is the paper's implementation, which was a prompt: literal <code class="inline">Thought:</code> and <code class="inline">Action:</code> strings, few-shot exemplars, and a parser. Every part of that is now owned by the model provider, and the three questions it used to answer for you are questions you now answer with configuration:</p>
+
+    <ul>
+      <li>Does the model reason <em>between</em> tool calls, or only at the start of a turn?</li>
+      <li>Does the reasoning from step <em>N</em> still exist when step <em>N+1</em> runs?</li>
+      <li>What does keeping it cost, in tokens and in cache?</li>
+    </ul>
+
+    <p>Nothing in your code fails if you get these wrong. The loop runs, the tools get called, the answers look plausible. You lose the interleaving the pattern is named after, and you find out from a quality regression rather than an error.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>The loop, explicitly.</h3>
+    <h3>You no longer write the thought, and the dial that replaced it can turn it off.</h3>
 
-    <p>With modern tool-calling APIs you do not prompt the literal strings "Thought:"/"Action:" — the model's reasoning lives in its text content and the action is a structured tool call. The structure is identical:</p>
+    <p>On the Claude API the manual control is gone. <code class="inline">thinking: {type: "enabled", budget_tokens: N}</code> is deprecated, and models numbered 4.7 and later — Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 among them — <strong>reject it with a 400</strong>. The replacement is <code class="inline">thinking: {type: "adaptive"}</code> with depth controlled by <code class="inline">output_config: {effort: …}</code>, and adaptive thinking interleaves between tool calls automatically, with no beta header. The <code class="inline">interleaved-thinking-2025-05-14</code> header that 4.x-era models needed can be dropped after migrating; on Claude Opus 4.6 manual mode never had interleaved thinking at all, only its adaptive mode did.</p>
+
+    <p>That migration looks like a syntax change and is not. The documentation is explicit about the behavioural difference: with a fixed budget, the model thinks at the start of each assistant turn you do not prefill; with adaptive thinking it decides whether and how much to think per request, and <em>"at lower effort settings, it might skip thinking entirely on easy inputs."</em></p>
+
+    <p>Read that against the paper's ablation. Removing the thought is the condition ReAct was defined in opposition to, and on a low-effort setting the model may enter it by itself, on whichever steps it judges easy. Defaults make this concrete rather than hypothetical: Claude Opus 5.5 and Haiku 5.5 default to <code class="inline">medium</code> effort, while other models that support effort default to <code class="inline">high</code>. So moving a working loop from one model to another can change how often it reasons before acting without any change to your prompt, your tools, or your code.</p>
+
+    <div class="callout">
+      <p>The instrument that tells you which loop you are running is <code class="inline">usage.output_tokens_details.thinking_tokens</code>, reported per response — and when streaming, only on the final <code class="inline">message_delta</code> event. Record it <em>per step</em>, not per run. A run-level average hides the case you care about, which is a trajectory that reasoned carefully for three steps and then acted without reasoning for eleven. A step with zero thinking tokens before a consequential tool call is the single most useful alert in a ReAct loop, and almost nobody has it. See <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">reasoning token accounting</a>.</p>
+    </div>
+
+    <p>Two practical notes on the dial itself. Effort is a coarse control deliberately — <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/adaptive-thinking-and-effort-budgets">adaptive thinking and effort budgets</a> argues that the useful signal is whether the model knows it is under a budget, not the budget's exact size, which <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/budget-awareness-not-budget-size">budget awareness, not budget size</a> develops. And if you are still on a manual-budget model, two numbers bound you: the minimum <code class="inline">budget_tokens</code> is 1,024, and above roughly 32k the documentation sends you to batch processing, because pushing a model past that produces long-running requests that hit system timeouts and open-connection limits.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Whether the thought survives the next observation is a model property, and it is billed.</h3>
+
+    <p>This is the setting teams most often do not know they have made. Thinking blocks from earlier turns either stay in the context or do not, and which one happens depends on the model you pointed at:</p>
+
+<pre class="standalone">Claude Opus 4.5, and Claude 4.6 and later
+    prior turns' thinking blocks are KEPT in context
+    and BILLED AS INPUT on every subsequent request
+
+Claude Sonnet 4.5, Claude Haiku 4.5, and earlier
+    prior turns' thinking blocks are STRIPPED</pre>
+
+    <p>On a stripping model, step 9's reasoning starts from the tool results alone: the trajectory is grounded but the deliberation is not cumulative. On a preserving model the reasoning accumulates — which is what <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/carrying-reasoning-across-tool-calls">carrying reasoning across tool calls</a> argues you usually want, because the alternative is a model re-deriving the same conclusion from the same observations every step — and you pay for it as input tokens, every step, forever.</p>
+
+    <p>Work the arithmetic once and it stops being abstract. Take a fifteen-step loop averaging 600 thinking tokens per step. On a preserving model, step <em>N</em>'s request re-reads the thinking of steps 1 through <em>N</em>−1, so across the run you pay for 600 × (0 + 1 + … + 14) = <strong>63,000 input tokens of re-read reasoning</strong>, on top of the 9,000 output tokens you paid to generate it. On a stripping model that number is zero and your step 9 is less informed. Neither is a bug. They are different operating points, and the quadratic one is only affordable because of <a class="xref" href="/concepts/prompt-caching">prompt caching</a>.</p>
+
+    <p>Which leads to the trap. Changing the thinking configuration invalidates cache breakpoints — switching modes does it, and in manual mode changing <code class="inline">budget_tokens</code> does it too, because the budget value is rendered into the prompt. The documentation's worked example is a three-request conversation on Sonnet 4.6 with message-level caching: the first request creates 1,370 cached tokens, the second reads all 1,370 back, and the third — identical except that the budget moved from 4,000 to 8,000 — re-creates all 1,370 and reads none. So the obvious dynamic optimisation, raising effort on hard steps and lowering it on easy ones, costs you a cache miss on the conversation prefix at each change. Pick an operating point and hold it for the life of a cached conversation; if you must vary effort, vary it between conversations, not within one. <a class="xref" href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV-cache budgeting for agent loops</a> covers the general version.</p>
+
+    <p>One more edge, for anyone who rewrites history mid-run. Preserved thinking is validated by a prefix check, and editing a tool result that comes <em>before</em> a response containing a thinking block can fail it. That makes the two most common context-management moves — rewriting an old result to shrink it, or dropping a call during <a class="xref" href="/deep-dives/memory-and-context/context-compaction">compaction</a> — operations that can invalidate the reasoning you were paying to keep. The outcome of a failed prefix check depends on the model, which is a polite way of saying test it on yours.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The loop, explicitly — and the invariant that stopped being true in December 2026.</h3>
+
+    <p>The control flow is unchanged from the paper, and the modern version is still about fifteen lines:</p>
 
 <pre class="standalone"><span class="c-cm"># The ReAct loop — framework-free</span>
 history = [user_query]
 <span class="c-kw">for</span> step <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_STEPS):
     resp = model.<span class="c-fn">call</span>(history, tools=TOOLS)   <span class="c-cm"># thought + maybe action</span>
-    history.<span class="c-fn">append</span>(resp)
+    history.<span class="c-fn">append</span>(resp)                      <span class="c-cm"># keep thinking blocks verbatim</span>
 
     <span class="c-kw">if</span> resp.stop_reason == <span class="c-st">"final_answer"</span>:
         <span class="c-kw">return</span> resp.text                       <span class="c-cm"># model chose to stop</span>
@@ -35,48 +82,43 @@ history = [user_query]
 
 <span class="c-kw">raise</span> <span class="c-fn">StepBudgetExceeded</span>(history)            <span class="c-cm"># bounded by construction</span></pre>
 
-    <p>Three properties make this production-grade. It is <strong>bounded</strong> (the step budget caps cost and runaway loops). It is <strong>observable</strong> (every thought and observation is in <code class="inline">history</code> — your trace is the data structure itself). And it is <strong>resumable</strong> if you persist <code class="inline">history</code> between steps.</p>
+    <p>Three properties make this production-grade, and all three survive. It is <strong>bounded</strong> — the step budget caps cost and runaway loops. It is <strong>observable</strong> — every thought and observation sits in <code class="inline">history</code>, so your <a class="xref" href="/concepts/trajectories">trajectory</a> is the data structure itself. And it is <strong>resumable</strong> if you persist <code class="inline">history</code>. The one line to get right that the 2022 version did not have is the comment on line 5: hand provider-returned thinking blocks back unmodified, signatures and all. Re-serialising them through your own schema is how teams accidentally opt out of preservation while believing they opted in.</p>
 
-    <div class="callout tip">
-      <p>The single highest-leverage instrumentation: log <code class="inline">history</code> after every step with the step index. Ninety percent of ReAct debugging is reading the trajectory and finding the step where the thought stopped being grounded in the last observation.</p>
-    </div>
-  </div>
+    <p>What <em>has</em> changed is the loop's central invariant. Until recently, every <code class="inline">tool_result</code> in <code class="inline">history</code> was the observation for the thought that requested it, and the trajectory was a sequence. Async tools on the Messages API, launched 9 December 2026, break that: a call can be answered with <code class="inline">status: "running"</code>, stay open for minutes, and have its real result arrive several steps later, after the model has already thought and acted on other things. The thought at step <em>N</em> can now be followed by an observation belonging to step <em>N</em>−4.</p>
 
-  <div class="step">
-    <div class="step-num">STEP 3</div>
-    <h3>When ReAct pays off.</h3>
-
-    <ul>
-      <li><strong>Open-ended information tasks</strong> where the next action genuinely depends on the last result: research, debugging, multi-hop QA, customer-support triage. If you cannot write the plan in advance, ReAct's per-step adaptivity is exactly the right tool.</li>
-      <li><strong>Noisy or partial tool results</strong> where the model must reason about whether a result is relevant before deciding what to do next.</li>
-      <li><strong>Small-to-moderate tool sets</strong> (roughly 3–15 tools) where the model can reliably select among them per step.</li>
-    </ul>
-  </div>
-
-  <div class="step">
-    <div class="step-num">STEP 4</div>
-    <h3>Failure modes — and the mitigations that actually work.</h3>
-
-    <p>ReAct's adaptivity is also its liability. The named failure modes, in rough order of how often they ship to production:</p>
-
-    <ul>
-      <li><strong>Looping / thrashing.</strong> The agent re-runs near-identical actions because each observation fails to advance the goal. Mitigation: a step budget (always), plus a cheap loop detector that flags repeated (tool, normalized-args) tuples and injects a "you have tried this; change approach or stop" message.</li>
-      <li><strong>Context rot on long trajectories.</strong> The history grows until early grounding facts are buried or evicted, and the model drifts. Mitigation: periodic context compaction — summarize old steps into a durable scratchpad, keep recent steps verbatim.</li>
-      <li><strong>Premature commitment.</strong> The model decides it has the answer after one weak observation. Mitigation: a reflection or verifier gate before <code class="inline">final_answer</code> (covered in its own essay) — do not solve this inside the ReAct prompt alone.</li>
-      <li><strong>Tool-selection errors at scale.</strong> With many similar tools the model picks the wrong one. Mitigation: a routing layer in front of the loop (its own essay) rather than more prose in the system prompt.</li>
-    </ul>
-
-    <div class="callout warn">
-      <p>Anti-pattern: "fix it in the system prompt." Each failure above has a structural mitigation. Piling instructions ("don't repeat actions, verify before answering, pick the right tool") into the prompt produces a brittle wall of text that the model follows inconsistently and that you cannot test. Prefer a loop-detector, a verifier node, and a router — code you can unit-test.</p>
-    </div>
+    <p>For the pattern this is a genuine change of shape, not a feature flag. Your trajectory becomes a partial order, so trajectory-based evaluation that assumes thought-then-observation pairs needs revisiting (<a class="xref" href="/deep-dives/evaluating-agents/trajectory-and-process-evaluation">trajectory and process evaluation</a>), and the gap between a call and its result is a window an injected message can fill by impersonating the result nobody has sent yet. <a class="xref" href="/blogs/the-job-queue-is-the-conversation">The job queue is the conversation</a> works through what the API does and does not do for you there. If your loop does not need it, the cheapest correct position is to not declare the wait tool and keep the sequence property.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 5</div>
+    <h3>Failure modes, and the mitigations that are code rather than prose.</h3>
+
+    <p>ReAct's adaptivity is also its liability. In rough order of how often they ship:</p>
+
+    <ul>
+      <li><strong>Looping and thrashing.</strong> The agent re-runs near-identical actions because each observation fails to advance the goal. Mitigation: a step budget, always, plus a loop detector that flags repeated (tool, normalised-args) tuples and injects "you have tried this; change approach or stop". Keep the detector outside the model.</li>
+      <li><strong>Silent reasoning collapse.</strong> New to the modern loop, and the one most likely to be mistaken for model degradation: steps stop thinking because effort is low, the model judged the input easy, or a migration dropped preservation. Mitigation: the per-step <code class="inline">thinking_tokens</code> alert from STEP 2. There is no other signal — the trace looks normal.</li>
+      <li><strong>Context rot on long trajectories.</strong> History grows until early grounding facts are buried or evicted and the model drifts (<a class="xref" href="/concepts/goal-drift">goal drift</a>). Mitigation: periodic <a class="xref" href="/deep-dives/memory-and-context/context-compaction">compaction</a> — summarise old steps, keep recent ones verbatim — with the prefix-check caveat from STEP 3 in mind.</li>
+      <li><strong>Premature commitment.</strong> The model decides it has the answer after one weak observation. Mitigation: a <a class="xref" href="/deep-dives/architectures-and-patterns/reflection-pattern">reflection</a> or verifier gate before the final answer. Do not solve this inside the ReAct prompt.</li>
+      <li><strong>Tool-selection errors at scale.</strong> With many similar tools the model picks the wrong one. Mitigation: a <a class="xref" href="/deep-dives/architectures-and-patterns/router-pattern">routing layer</a> in front of the loop, not more prose in the system prompt.</li>
+      <li><strong>Unbounded wall-clock.</strong> A fifteen-step loop with a thirty-second tool ceiling and client retries is a legitimately very long run. Mitigation: a deadline budget for the whole trajectory, not per call — see <a class="xref" href="/operations/agentops/timeouts-and-deadline-budgets">timeouts and deadline budgets</a> and <a class="xref" href="/deep-dives/architectures-and-patterns/tool-error-recovery">tool-use loops and error recovery</a>.</li>
+    </ul>
+
+    <div class="callout warn">
+      <p>Anti-pattern: "fix it in the system prompt." Each failure above has a structural mitigation. Piling instructions — don't repeat actions, verify before answering, pick the right tool — into the prompt produces a brittle wall of text the model follows inconsistently and that you cannot test. A second anti-pattern now joins it: <em>reading the model's own thinking as an explanation of its behaviour</em>. The reasoning you preserve is there to improve the next step, not to audit the last one; <a class="xref" href="/concepts/chain-of-thought-faithfulness">chain-of-thought faithfulness</a> covers why a plausible trace is not evidence, and on some models what you get back is a summary or an encrypted blob rather than the raw trace at all (<a class="xref" href="/deep-dives/reasoning-and-test-time-compute/reasoning-summaries-and-encrypted-traces">reasoning summaries and encrypted traces</a>).</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
     <h3>When NOT to use plain ReAct.</h3>
 
-    <p>ReAct is the wrong default when the task has a <em>known, stable structure</em>. If you already know the five steps to onboard a customer, per-step re-deliberation is wasted latency and a chance to go off-script — use plan-and-execute or a hard-coded workflow with model calls at the leaves. ReAct also degrades on long-horizon tasks: with no global plan it loses the thread after ~15–25 steps. And for tasks with verifiable answers (code, math), a single ReAct pass underperforms a search or evaluator-optimizer loop that exploits the cheap correctness signal.</p>
+    <p>ReAct is the wrong default when the task has a known, stable structure. If you already know the five steps to onboard a customer, per-step re-deliberation is wasted latency and a chance to go off-script — use <a class="xref" href="/deep-dives/architectures-and-patterns/plan-and-execute">plan-and-execute</a> or a hard-coded workflow with model calls at the leaves. It also degrades on long horizons: with no global plan it tends to lose the thread somewhere past fifteen to twenty-five steps, which is the regime where the step-level discipline above stops being optional. And for tasks with a cheap correctness signal — code, math — a single ReAct pass underperforms a search or evaluator-optimiser loop that exploits it (<a class="xref" href="/deep-dives/architectures-and-patterns/agent-search-strategies">search strategies</a>, <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/verifier-guided-search">verifier-guided search</a>). <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/when-reasoning-helps">When reasoning helps</a> is the general form of the question.</p>
 
-    <p>The honest one-line tradeoff: <strong>ReAct buys maximal adaptivity at the cost of global coherence and predictable cost.</strong> The patterns in the following essays each reclaim some coherence by reintroducing structure ReAct deliberately omits.</p>
+    <p>The honest one-line trade-off is unchanged: <strong>ReAct buys maximal adaptivity at the cost of global coherence and predictable cost.</strong> What has changed is that two of its three defining properties are now settings rather than prompt text, and the defaults are not chosen for your workload.</p>
+
+    <div class="callout tip">
+      <p>Before you call a loop ReAct, verify three things on the model you are actually shipping. One: thinking is interleaved — on the Claude API that means <code class="inline">thinking: {type: "adaptive"}</code>, no deprecated <code class="inline">budget_tokens</code>, and effort high enough that the model does not skip reasoning on steps you consider consequential. Two: thinking blocks are preserved and returned unmodified, and you have priced the quadratic input cost against a stable cache rather than discovering it on an invoice. Three: you alert on per-step <code class="inline">thinking_tokens</code> hitting zero. The first two make the pattern work; the third is the only thing that tells you it stopped.</p>
+    </div>
   </div>
 </section>

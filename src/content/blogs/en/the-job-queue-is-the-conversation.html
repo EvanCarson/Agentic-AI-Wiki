@@ -1,0 +1,143 @@
+<p class="lede">A tool call on the Messages API can now stay open for minutes while Claude goes on working — and the documentation is unusually blunt about what the API does not do for you: it "keeps no connection open during a wait, measures no timeout, and doesn't report which calls are running. It reads a call's state only from the conversation." That last sentence is the whole design. Your transcript is the job registry now, and almost every mechanism you were using to keep a transcript small is unavailable while a job is in it.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Async tools shipped on the Messages API on 9 December 2026, alongside a beta of the same feature inside Claude Managed Agents. Three pieces make it work, and two of the three are yours to run.</p>
+  <table>
+    <thead>
+      <tr><th>Piece</th><th>What it is</th><th>Who runs it</th><th>Failure if you skip it</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>status: "running"</code></td>
+        <td>A <code>tool_result</code> block that answers a call without ending it. Any other <code>tool_result</code> is a final result and closes the call.</td>
+        <td>The API reads it.</td>
+        <td>The call is ordinary and blocks, as before.</td>
+      </tr>
+      <tr>
+        <td>The <code>wait</code> tool</td>
+        <td>A tool Claude calls when it has nothing else to do or say until a result arrives.</td>
+        <td><strong>You declare it and you answer it.</strong></td>
+        <td>A 400 if a running or late result is in the request without it available.</td>
+      </tr>
+      <tr>
+        <td>The in-flight registry</td>
+        <td>Which calls are open, when each started, which deadline each is against.</td>
+        <td><strong>You, entirely.</strong> No endpoint reports it.</td>
+        <td>Nothing errors. The work silently never finishes.</td>
+      </tr>
+    </tbody>
+  </table>
+  <figure>
+    <img src="/blogs/the-job-queue-is-the-conversation/arch-async-call-lifecycle.svg" alt="A sequence between your application and the Messages API. Claude calls a slow tool, the application answers immediately with a tool_result whose status is running, which leaves the call open. Claude then calls another tool, calls the application-declared wait tool, and finally receives a late result that closes the original call. Throughout, no connection stays open, no timeout is measured, and no endpoint lists running calls." width="900" height="500" loading="lazy" />
+    <figcaption>One call, several results. The second one is the one that ends it.</figcaption>
+  </figure>
+  <p>The vocabulary is worth learning because the error messages use it. A call's <strong>first result</strong> is the one in the <code>user</code> message immediately after the call; a <strong>late result</strong> is any later result for the same call. A <strong>running result</strong> leaves the call open, a <strong>final result</strong> ends it, and a late result that is itself a running result is a <strong>progress update</strong>.</p>
+</section>
+
+<section>
+  <h2>The API is deliberately amnesiac about your jobs</h2>
+  <p>Read the design claim again, because it is easy to skim past as a limitation when it is actually the architecture: the API "reads a call's state only from the conversation."</p>
+  <p>There is no job ID that is not a <code>tool_use_id</code>, no list endpoint, no server-side clock. If your process restarts while <code>tu_1</code> is open, the API will not remind you; it will happily continue a conversation in which a call has been running since Tuesday. If your tool crashes and never produces a final result, nothing times out — the turn simply ends, and the next request contains a call that will stay open until you close it or abandon the conversation. This is the same bargain as <a href="/operations/agentops/durable-state-and-resumability">durable state and resumability</a>, except that the durable store is a message array you are also paying input tokens on.</p>
+  <p>So the first thing to build is not an async tool. It is the table that async tools assume you already have: one row per open <code>tool_use_id</code>, with a start time, an owning conversation, a deadline you enforce yourself, and an idempotency key so that a replayed transcript cannot start the work twice. <a href="/operations/agentops/idempotency-and-retries">Idempotency and retries</a> stops being hygiene here and becomes the thing that keeps a test run from being launched three times by three replays of the same message list.</p>
+</section>
+
+<section>
+  <h2>Everything that keeps a conversation small is off while a call is open</h2>
+  <figure>
+    <img src="/blogs/the-job-queue-is-the-conversation/data-feature-compatibility.svg" alt="Matrix of five Messages API features against their status with async tools and the cost each carries. Batch processing and compaction on demand are unavailable, tool-result clearing and message threads work with limits, and prompt caching is supported but lost by a long wait." width="900" height="400" loading="lazy" />
+    <figcaption>The non-blocking win is paid for in context-management options.</figcaption>
+  </figure>
+  <p>This is the part that will surprise teams who read the launch note and nothing else. Four of the mechanisms you reach for on a long agent run behave differently, and the documentation lists each one explicitly.</p>
+  <h3>Batch processing is unavailable</h3>
+  <p>In a batch, a request carrying the wait tool or a <code>status</code> field "ends with an <code>errored</code> result." So the two features you would most want to combine — the agent that waits on slow work, and the 50%-cheaper lane for work nobody is watching — are mutually exclusive. If your long-running agent runs cost you a <a href="/concepts/batch-and-async-inference">batch discount</a>, that is a real number to put against the latency you are buying.</p>
+  <h3>Compaction on demand is unavailable, and stays unavailable</h3>
+  <p>With a running or late result anywhere in <code>messages</code>, a request that sets <code>compaction</code> returns a 400 — <em>"even after every call has ended."</em> That clause is the one to read twice. A single async call anywhere in the history permanently disqualifies the conversation from on-demand <a href="/deep-dives/memory-and-context/context-compaction">compaction</a>. Compaction at a token threshold still works, but with its own rule: if a call was still running when the <code>compaction</code> block was written, you must keep the messages before the block — again, even after the call ends — or the call can no longer accept results.</p>
+  <h3>Tool-result clearing refuses to clear the async material</h3>
+  <p>Context editing with <code>clear_tool_uses_20250919</code> "leaves every async call and all its results in place even after the call has ended." The mechanism whose job is to bound a growing transcript declines to touch exactly the blocks async tools add. Worse, the documented second-order effect is a cache problem: because the async call's results hold the prompt over the <code>input_tokens</code> trigger, each new ordinary result causes an older one to be cleared, and each clear invalidates the cache. The fix in the docs is to raise <code>clear_at_least</code> so clearing happens in larger batches — which is to say, you now tune a context-editing parameter against your tool latency.</p>
+  <h3>Message threads can 404 out from under you</h3>
+  <p>Threads are short-lived by design, so "a call that runs for minutes can outlive the thread, and the request with its late result then returns a 404 error." The guidance for recovery is to replay the whole conversation from your own copy into a new create request — which means that a feature sold for cutting time to first token obliges you to keep a full local transcript anyway. Two sentences deserve to be quoted directly, because they decide how defensively you write the client: the 404 "can happen even on a thread that you have just used", and "some threads don't accept late results at all, and only this error tells you so."</p>
+  <p>Prompt caching is the gentlest of the four and still has a sharp edge: "a wait that outlasts the cache's lifetime loses the cache." The documented workaround is to re-send the previous request with <code>max_tokens: 0</code> before the entry expires — a keepalive request whose only purpose is to stop a <a href="/concepts/prompt-caching">cache entry</a> dying while a build runs.</p>
+  <p>Put together, the pattern is consistent rather than arbitrary. An open call is a commitment that the conversation prefix must stay addressable, and every context-management feature works by making some of that prefix unaddressable. You cannot have both, so the API refuses the combination instead of silently losing your tool result.</p>
+</section>
+
+<section>
+  <h2>An open call is a slot that other output can fill</h2>
+  <p>The security page for this feature contains the most candid sentence Anthropic has published about a tool-use mechanism: while a call is running, text in another tool's output "can look like that call's result, and Claude sometimes treats it as the real result. The API can't prevent this, so plan for it."</p>
+  <p>This is worth stating plainly because it is a new shape, not a restatement of ordinary <a href="/operations/safety-and-security/prompt-injection">prompt injection</a>. In a synchronous loop, a forged tool result has to beat a real one that is arriving in the same message. While a call is open, there is no real result to compete with — there is a declared expectation of a result, held open for minutes, and any text the model reads in the meantime is a candidate. An attacker who can put text into a ticket, an email, a build log or a fetched page does not need to impersonate your infrastructure; they need to write the sentence your agent is waiting to hear. The vendor's own worked example is an email crafted to look like a refund approval, arriving in another tool's output while the real approval is still pending.</p>
+  <p>That is a <a href="/deep-dives/agent-security/time-of-check-to-time-of-use">time-of-check-to-time-of-use</a> window with a duration you chose, and the mitigation is the familiar one, now mandatory rather than advisable: the risky step is enforced in your code, not in the model's reading of a result. The documented pattern is worth copying literally. An <code>issue_refund</code> tool takes only a refund ID; the function behind it looks up the approval in a store that "nothing in the conversation can write to" and returns <code>status: "failed"</code> when there is none; the payee and the amount come from your record of the refund rather than from the model's arguments. Two smaller rules travel with it — label third-party text with its origin in the result that carries it, and escape <code>&lt;</code> and <code>&gt;</code> before embedding it, except where Claude must see the text byte-exact, such as source code it is editing.</p>
+</section>
+
+<section>
+  <h2>The user message nobody wrote</h2>
+  <p>One consequence deserves its own heading because it quietly breaks an assumption almost every agent has baked in. After Claude ends its turn, your application sends the late result in a <code>user</code> message — a message containing only <code>tool_result</code> blocks, produced by your runtime, with no human anywhere near it. The docs say the obvious thing: "the user didn't write that message, so don't count it as approval of a risky call in Claude's next response."</p>
+  <p>Every <a href="/concepts/instruction-hierarchy">instruction hierarchy</a> in production leans on role as a proxy for authority: <code>system</code> is you, <code>user</code> is the human, <code>tool_result</code> is the world. Async tools introduce a fourth category that wears the second one's clothes. If any part of your stack treats "a user message arrived" as a liveness or consent signal — an approval heuristic, an idle timer, a "the human is still here" check, a <a href="/playbooks/agent-ux-and-human-interaction/approval-and-confirmation-ux">confirmation</a> flow that resumes on the next turn — it will now fire on your own plumbing. Audit for that before you ship, because nothing errors when you get it wrong.</p>
+  <p>The structured-output interaction has the same flavour: Claude can end its turn while a call is running, so "a JSON response isn't always the final answer." The suggested fix is a field in your schema that says whether the work has finished, or a check against your own registry before you treat a response as terminal. Either way, the authority on completion is your table, not the shape of the reply.</p>
+</section>
+
+<section>
+  <h2>When this is the right tool</h2>
+  <p>The docs draw the line at minutes: async tools are for "a test run, a build, or a job on another system", and for anything returning in seconds "an ordinary result is simpler because sending the result later usually costs another request and a response." That cost is the honest counterweight — non-blocking is not free, it is paid in round trips.</p>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Reach for async tools</th><th>Reach for something else</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>A build or test suite, user watching</td><td>Yes — this is the motivating case, and the alternative is a spinner</td><td>—</td></tr>
+      <tr><td>A tool that returns in under ~10s</td><td>No</td><td>An ordinary result; you would pay a round trip to save nothing</td></tr>
+      <tr><td>Overnight bulk work, nobody watching</td><td>No — batch rejects the request</td><td><a href="/operations/agentops/bulk-and-backfill-runs">Batch, with a queue outside the conversation</a></td></tr>
+      <tr><td>Work that must survive a deploy or a crash</td><td>Only with your own durable registry beside it</td><td><a href="/deep-dives/architectures-and-patterns/durable-execution-langgraph-plus-temporal">A durable execution runtime</a></td></tr>
+      <tr><td>A tool whose result authorises money or a deploy</td><td>Only with the check in your code and the values from your records</td><td>—</td></tr>
+      <tr><td>A server tool, MCP connector call, or Claude-run code</td><td>Not possible — those calls cannot be async</td><td>Answer them with a final result</td></tr>
+    </tbody>
+  </table>
+  <p>One pre-flight detail that will save a confusing 400: every model in a <code>fallbacks</code> list must itself support async tools, including a client-side fallback, and the advisor tool's model must too. You can check a model in code by reading <code>capabilities.async_tools.supported</code> from the Models API rather than hard-coding a list that will age.</p>
+</section>
+
+<section>
+  <h2>What to do with this</h2>
+  <ul>
+    <li><strong>Build the registry before the tool.</strong> One row per open <code>tool_use_id</code>: start time, conversation, your own deadline, idempotency key, terminal state. The API will never tell you any of it.</li>
+    <li><strong>Declare the <code>wait</code> tool on the first request.</strong> Adding it later changes <code>tools</code>, which invalidates the prompt cache and, on a message thread, forces a replay because a continue request cannot send <code>tools</code>.</li>
+    <li><strong>Decide your context strategy up front.</strong> One async call costs you on-demand compaction for the life of the conversation. If you were counting on it, choose which you want before the first <code>status: "running"</code> ships.</li>
+    <li><strong>Grep for role-as-authority.</strong> Anywhere your code reads "a <code>user</code> message arrived" as consent, presence, or a timer reset, it is now reading your own runtime.</li>
+    <li><strong>Make every risky tool take an ID.</strong> Not an amount, not a payee, not a URL. The lookup is the control, and it is the only one that holds when a forged result lands in the open slot.</li>
+  </ul>
+  <p>The larger point is not specific to one vendor. We have spent two years moving agent state out of the application and into the transcript, because the transcript is what the model conditions on and everything else is a lie the model cannot see. Async tools follow that logic to its end: the queue is in the messages because nowhere else is authoritative. It is a coherent choice, and it means the conversation is no longer a log of what happened. It is live operational state, and it needs the same care — a clock, an owner, a deadline, an idempotency key — that you would give any other queue holding minutes of unfinished work.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Do async tools let a tool call outlive the HTTP request?</h3>
+  <p>Yes, and that is the point: the API keeps no connection open while a call is running. The request completes normally, the call stays open in the message history, and you send its result in a later request whenever the work finishes.</p>
+  <h3>Who implements the <code>wait</code> tool?</h3>
+  <p>You do. It is an ordinary tool that your application declares and answers; Claude calls it when it has nothing else to do or say until a result arrives. Nothing on the server side blocks or sleeps on your behalf.</p>
+  <h3>What happens if a tool never returns?</h3>
+  <p>Nothing, which is the hazard. The API measures no timeout and does not list running calls, so an abandoned call simply stays open in the transcript. Enforce your own deadline and close the call with a failed result when it expires.</p>
+  <h3>Can I use async tools with batch processing to save money?</h3>
+  <p>No. In a batch, a request with the wait tool or a <code>status</code> field ends with an <code>errored</code> result. Pick the latency win or the batch discount, not both.</p>
+  <h3>Does an async call stop me compacting the conversation later?</h3>
+  <p>On-demand compaction, yes — permanently, for that conversation, even after every call has ended. Compaction at a token threshold still works, but you must keep the messages before the <code>compaction</code> block if a call was running at that point.</p>
+  <h3>Can a late result be faked?</h3>
+  <p>A result block in the request cannot be forged by an attacker who only controls content, but the effect can be achieved another way: while a call is open, text in another tool's output can be mistaken for that call's result. The documentation states that the API cannot prevent this, so the enforcement has to live in your code.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/deep-dives/architectures-and-patterns/react-pattern">ReAct, interleaving reasoning and acting</a> — what an open call does to the loop's central invariant.</li>
+    <li><a href="/deep-dives/mcp/mcp-tasks-and-long-running-work">MCP tasks and long-running work</a> — the same problem solved at the protocol layer, with server-side state.</li>
+    <li><a href="/operations/agentops/idempotency-and-retries">Idempotency and retries</a> — why a replayed transcript must not start the job twice.</li>
+    <li><a href="/operations/agentops/timeouts-and-deadline-budgets">Timeouts and deadline budgets</a> — the clock you now own outright.</li>
+    <li><a href="/deep-dives/agent-security/time-of-check-to-time-of-use">Time-of-check to time-of-use</a> — the window an open call holds open on purpose.</li>
+    <li><a href="/concepts/context-taint-tracking">Context taint tracking</a> — carrying provenance on a datum rather than trusting its position.</li>
+  </ul>
+  <h3>Sources:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools">Async tools</a> — the feature overview, terminology and availability matrix.</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools-with-other-features">Async tools with other features</a> — the compatibility table quoted above.</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-async-tool-output-safely">Handle async tool output safely</a> — the forged-result risk and the enforcement pattern.</li>
+    <li><a href="https://platform.claude.com/docs/en/release-notes/api">Claude API release notes</a> — the 9 December 2026 entries for async tools on the Messages API and in Managed Agents.</li>
+  </ul>
+</section>
