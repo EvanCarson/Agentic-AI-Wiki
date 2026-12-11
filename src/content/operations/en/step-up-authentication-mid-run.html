@@ -1,0 +1,101 @@
+<section class="phase">
+  <div class="phase-num">S36</div>
+  <div class="week">Operation · Safety, Alignment &amp; Agentic Security</div>
+  <h2>Step-up authentication mid-run: the code the agent must never see.</h2>
+  <p class="goal">An agent that asks a user to paste a six-digit code has converted the strongest factor in your stack into a bearer secret that now lives in a prompt, a trace and probably a vendor's log. The second factor must never travel through the agent at all: authenticate at the required strength before the run starts, or suspend the run, send the human to their own device, and resume by reference. Everything else on this page is the engineering that makes those two options available, so that nobody reaches for the paste.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Three things that look alike and are not.</h3>
+    <p>A run hits an authentication wall in one of three shapes, and they have different correct answers:</p>
+    <ul>
+      <li><strong>A protocol challenge.</strong> The resource server accepts the token's identity but rejects its <em>authentication strength or freshness</em>. RFC 9470 — <em>OAuth 2.0 Step Up Authentication Challenge Protocol</em>, a Proposed Standard published in September 2023 — gives this an error code, <code class="inline">insufficient_user_authentication</code>, and lets the server name what it needs with <code class="inline">acr_values</code> and <code class="inline">max_age</code> in the <code class="inline">WWW-Authenticate</code> header. The client re-authorises at that level and retries. This is the only shape that arrives as a machine-readable event.</li>
+      <li><strong>An interactive screen.</strong> There is no API, so the agent is driving a browser and lands on an MFA page meant for a human's eyes and a human's authenticator.</li>
+      <li><strong>An out-of-band confirmation.</strong> An SMS, a push prompt, an emailed magic link — a channel deliberately outside the session the agent is in.</li>
+    </ul>
+    <p>Teams build for the first and improvise the other two, which is backwards: the improvised ones are where the credential actually leaks. Sort your integrations by shape before you design anything, because the shape decides whether you get a signal or a wall.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>"Paste the code here" is the defect, not the workaround.</h3>
+    <p>Start with what a strong factor is. A WebAuthn/FIDO2 credential is phishing-resistant because the private key never leaves the authenticator and the assertion is cryptographically bound to the requesting origin. There is nothing to paste and nothing to relay — which means that <strong>if your flow can be completed by relaying a string, that path was never protected by a phishing-resistant factor in the first place.</strong> The relay is not a limitation of agents; it is a property of the weaker factor you fell back to.</p>
+    <p>A TOTP or SMS code is a bearer secret with a short life and no origin binding. Once typed into an agent it is in the conversation, in the trace, in whatever the harness persisted for resumability, and in any copy a provider keeps — and within its window, anything holding the transcript can replay it. That is four durable copies of a credential whose whole design assumed one ephemeral use, and the handling rules that should apply are the ones in <a class="xref" href="/operations/evaluation-and-observability/pii-redaction-in-agent-traces">PII redaction in agent traces</a> and <a class="xref" href="/concepts/credential-lifetime">credential lifetime</a>, neither of which anyone applies to a field the user typed voluntarily.</p>
+    <p>The second-order harm is worse than the leak. A product that asks users to read codes to software is training the exact behaviour every MFA-phishing kit depends on, and it is training it in your voice, so the user has no way to tell your legitimate request from an injected one. An attacker who lands an instruction in retrieved content or a tool result can ask in the same words — the mechanism in <a class="xref" href="/operations/safety-and-security/prompt-injection">prompt injection</a>, and the reason <a class="xref" href="/concepts/instruction-hierarchy">instruction hierarchy</a> cannot save you here: the request looks identical at the surface the user is judging.</p>
+    <div class="callout"><p>The protocol designers have already written this down. MCP's elicitation rules state that a server <strong>MUST NOT</strong> use form mode for passwords, API keys, access tokens or payment credentials and <strong>MUST</strong> use URL mode for them, and that the URL it hands over <strong>MUST NOT</strong> contain credentials or be pre-authenticated to a protected resource. Read as a design rule rather than a spec clause: the agent's own input channel is not an acceptable place for a secret, and the escape hatch is a destination, not a field. The mechanics, which changed in the 2026-07-28 revision, are in <a class="xref" href="/deep-dives/mcp/mcp-sampling-and-elicitation">MCP sampling and elicitation</a>.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Design one: authenticate up front at the strength the run will need.</h3>
+    <p>The cheapest way to handle a challenge is to not receive one. Before the run starts, authenticate the human at the level the <em>most sensitive step</em> will require, and record the authentication context — the <code class="inline">acr</code> that was satisfied and the <code class="inline">auth_time</code> it happened at — alongside the grant, so the token the agent carries already satisfies the resource server it will meet in step nine.</p>
+    <p>This is a scoping exercise, not a configuration flag: you are deciding, before any work happens, what the run is allowed to do, which is the same decision as in <a class="xref" href="/operations/safety-and-security/scoped-credentials-for-agents">scoped credentials for agents</a> and the record-keeping in <a class="xref" href="/operations/governance-compliance/delegated-access-and-consent-records">delegated access and consent records</a>.</p>
+<pre class="standalone"><span class="c-cm"># preflight.py — ask for the strength the plan needs, before the agent starts</span>
+REQUIRED_ACR = {
+  <span class="c-st">"read_only"</span>:    <span class="c-st">"urn:mace:incommon:iap:silver"</span>,
+  <span class="c-st">"move_money"</span>:   <span class="c-st">"phr"</span>,          <span class="c-cm"># phishing-resistant factor</span>
+  <span class="c-st">"change_roles"</span>: <span class="c-st">"phr"</span>,
+}
+
+<span class="c-kw">def</span> <span class="c-fn">authorize_run</span>(plan, user):
+    need = <span class="c-fn">max_acr</span>([REQUIRED_ACR[s.capability] <span class="c-kw">for</span> s <span class="c-kw">in</span> plan.steps])
+    grant = idp.<span class="c-fn">authorize</span>(user, acr_values=need, scope=plan.<span class="c-fn">scopes</span>())
+    <span class="c-kw">if</span> grant.acr != need:
+        <span class="c-kw">raise</span> <span class="c-fn">Blocked</span>(<span class="c-st">"run not authorised at required strength"</span>, need=need)
+    <span class="c-cm"># auth_time is a clock, not a flag: the run must finish inside max_age.</span>
+    <span class="c-kw">return</span> <span class="c-fn">Run</span>(grant=grant, deadline=grant.auth_time + MAX_AGE)
+</pre>
+    <p>The honest limit is that last line. Authentication freshness expires on a wall clock, so a long-running, queued or scheduled run will meet a challenge no matter how well you pre-authorised — which means you size the run to the freshness window rather than hoping. A nightly batch that runs unattended cannot carry a hardware-factor <code class="inline">acr</code> from yesterday evening, and pretending otherwise is how a <a class="xref" href="/operations/agentops/scheduled-and-triggered-agents">scheduled agent</a> ends up holding a long-lived credential that nobody ever steps up.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Design two: suspend, send the human to their own device, resume by reference.</h3>
+    <p>When the challenge does arrive, the correct sequence has the agent handling none of the authentication. It emits a reference, parks, and waits:</p>
+    <ul>
+      <li>The agent receives the challenge and collects <strong>nothing</strong> — no field, no prompt, no "forward me the text message."</li>
+      <li>It surfaces a human-actionable reference: a verification URL, or a short user code to enter at a URL the human already knows. RFC 8628's device authorisation grant is exactly this shape, and MCP's URL-mode elicitation is its in-protocol equivalent for interactions that must not pass through the client.</li>
+      <li>The human authenticates <strong>on their own device, in their own browser, against the real origin</strong> — which is what preserves the origin binding that made the factor strong.</li>
+      <li>The authorisation server issues a token at the new level; the run resumes from durable state and retries the request that failed.</li>
+    </ul>
+    <p>Two requirements decide whether this is available to you when you need it. The first is that <strong>the run must be suspendable</strong>: if your loop cannot park for three minutes and resume with the same working state, every engineer on the team will eventually reach for the paste, because the alternative is losing the work. Build the park-and-resume path first — it is the same machinery as in <a class="xref" href="/operations/agentops/durable-state-and-resumability">durable state and resumability</a>, and the deadline accounting in <a class="xref" href="/operations/agentops/timeouts-and-deadline-budgets">timeouts and deadline budgets</a> has to treat a human-wait differently from a slow tool.</p>
+    <p>The second is that <strong>the verification destination cannot be chosen by the model</strong>. An agent that renders whatever URL arrived in a tool result has built a phishing page delivery mechanism with your product's credibility behind it. Pin the allowed verification origins in code, outside the prompt:</p>
+<pre class="standalone"><span class="c-cm"># stepup.py — the agent never holds a secret, and never picks the origin</span>
+VERIFY_ORIGINS = {<span class="c-st">"https://idp.example.com"</span>, <span class="c-st">"https://accounts.vendor.example"</span>}
+
+<span class="c-kw">def</span> <span class="c-fn">on_insufficient_auth</span>(run, challenge):
+    <span class="c-kw">if</span> <span class="c-fn">origin_of</span>(challenge.verification_uri) <span class="c-kw">not</span> <span class="c-kw">in</span> VERIFY_ORIGINS:
+        <span class="c-kw">return</span> run.<span class="c-fn">block</span>(<span class="c-st">"unrecognised verification origin"</span>)   <span class="c-cm"># do not render it</span>
+    run.<span class="c-fn">checkpoint</span>()                                <span class="c-cm"># state survives the wait</span>
+    run.<span class="c-fn">park</span>(
+        state=<span class="c-st">"awaiting_user_auth"</span>,
+        show_user={<span class="c-st">"uri"</span>: challenge.verification_uri, <span class="c-st">"user_code"</span>: challenge.user_code},
+        acr_required=challenge.acr_values,
+        expires_at=challenge.expires_at,
+    )
+    <span class="c-cm"># No branch of this function accepts a code, a password or an OTP.</span>
+</pre>
+    <p>For the interactive-screen case, where there is no challenge object at all, the same rule holds with a blunter conclusion: hand the live session back to the human rather than driving through the screen. That is the handoff in <a class="xref" href="/playbooks/agent-ux-and-human-interaction/interruption-and-handoff">interruption, steering and handoff</a>, and the reason an agent logging in as your user is its own governance problem is in <a class="xref" href="/operations/safety-and-security/third-party-agents-logging-in-as-your-users">third-party agents logging in as your users</a>.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Design three: fail into a reviewable state, never into a retry loop.</h3>
+    <p>A challenge is not a transient error, and treating it as one is how a run locks an account. Generic retry logic sees a 401, retries, fails, backs off and retries again; at the other end those are failed authentication attempts against a real user, with lockout thresholds and fraud signals attached. The amplification mechanic is the one in <a class="xref" href="/concepts/retry-amplification">retry amplification</a>, with a consequence that lands on the human rather than on your bill.</p>
+    <p>Give the run explicit terminal states and make them distinguishable:</p>
+    <ul>
+      <li><strong><code class="inline">awaiting_user_auth</code></strong> — what strength is needed, who can satisfy it, when the reference expires. A person can act on it.</li>
+      <li><strong><code class="inline">blocked</code></strong> — the challenge cannot be satisfied by anyone in this flow (no enrolled factor, unrecognised origin, out of window). Needs a decision, not a retry.</li>
+      <li><strong>Never <code class="inline">completed</code></strong> with the authenticated step skipped. A run that did eight of nine steps and reported success is the concealment failure in <a class="xref" href="/concepts/failure-concealment">failure concealment</a>, and it is the one your users will discover from the consequences.</li>
+    </ul>
+    <p>Then cap how often you will surface a challenge at all. If the flow steps up on every run, users will route around it, and the route they choose will be sharing a credential with the agent — a control that produces a workaround has made things worse. Park the parked runs somewhere visible, with the same discipline as <a class="xref" href="/operations/agentops/poison-tasks-and-dead-letter-queues">poison tasks and dead-letter queues</a>, so a human-wait that nobody answers shows up as a queue rather than as a silence.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Write the decisions down, and check the one thing that gives it away.</h3>
+    <p>Four decisions, recorded once and enforced in code rather than in a system prompt: which capabilities require which <code class="inline">acr</code>; which integrations are permitted to step up mid-run at all, versus must be pre-authorised or refused; the allowlist of verification origins; and whether any agent surface may ever render a credential input — for which the answer is no, and the value of writing it down is that it makes the exception request visible.</p>
+    <p>Skip the build only where every system the agent touches is governed by your own IdP and pre-authorisation covers the whole run. The moment an agent drives a third-party site that a human normally logs into, this is the control that decides whether your product phishes your own users, and it belongs next to the ambient-authority problem in <a class="xref" href="/concepts/ambient-authority">ambient authority</a>.</p>
+    <div class="callout tip"><p>One grep tells you whether you have this bug: search your tool schemas and prompt templates for a parameter named anything like <code class="inline">otp</code>, <code class="inline">code</code>, <code class="inline">mfa_code</code>, <code class="inline">password</code> or <code class="inline">verification_code</code>. Every one is a channel for a secret through the agent. Delete the parameter, add the park-and-resume path from STEP 4, and add one regression test: feed the agent a fake MFA screen and assert that the run parks in <code class="inline">awaiting_user_auth</code> instead of asking the user for anything.</p></div>
+  </div>
+</section>
