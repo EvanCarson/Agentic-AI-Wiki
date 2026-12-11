@@ -1,0 +1,108 @@
+<section class="phase">
+  <div class="phase-num">E30</div>
+  <div class="week">Operation · Evaluation &amp; Observability</div>
+  <h2>Per-tenant correctness: the same answer is right for one customer and wrong for another.</h2>
+  <p class="goal">A 92% pass rate can hide four customers whose agent is wrong one time in five, and those four are the ones who leave. For a multi-tenant agent, correctness is a function of configuration, so the only honest headline is the worst tenant's pass rate — and the moment you stratify by tenant, the eval set you were proud of turns out to be too small to say anything about any single one of them. That is the finding, not a nuisance to route around.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The pooled number averages over a distribution you never ship.</h3>
+    <p>Take a concrete suite: 200 cases, 40 tenants, 184 passes. The headline is 92%, and the 95% Wilson interval on it is 87.4–95.0% — tight enough that you would defend it in a release review. Now hold that number fixed and distribute the 16 failures two different ways.</p>
+    <ul>
+      <li><strong>Spread.</strong> Failures land roughly 0.4 per tenant, scattered across hard inputs. Every customer sees an agent that is right about nineteen times in twenty. This is the world the headline implies.</li>
+      <li><strong>Concentrated.</strong> All 16 failures land inside 4 tenants, 4 of their 5 cases each. Thirty-six customers see a flawless agent; four see one that is wrong 80% of the time. The headline is still 92%.</li>
+    </ul>
+    <p>Both worlds produce the same number, the same confidence interval and the same green check. Only one of them is a churn event, and nothing in the pooled statistic distinguishes them. This is ordinary Simpson's-paradox territory: an aggregate over heterogeneous strata describes no stratum in particular, and the aggregate is only a fair summary of the population when the per-tenant distribution is tight — which is precisely the thing you have not measured.</p>
+    <div class="callout"><p>The asymmetry that makes this worse than a generic statistics problem: your customers do not experience the pooled rate. Each one experiences their own stratum, every day, and they renew or churn on that. A pooled metric is the one number guaranteed to be nobody's experience.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Write down what "correct" depends on, because that is your stratification key.</h3>
+    <p>Concentration is not bad luck. It is the predictable result of an agent whose right answer is parameterised by per-customer configuration. Enumerate the axes that actually move the expected output:</p>
+    <ul>
+      <li><strong>Policy parameters</strong> — the refund ceiling, the discount authority, the SLA, the retention window, the escalation threshold. A $200 refund is correct for one tenant and a policy breach for the next.</li>
+      <li><strong>Corpus</strong> — their help centre, their contracts, their product catalogue. The same question has different true answers against different documents.</li>
+      <li><strong>Entitlement</strong> — what the asking user is allowed to see. The correct response to a question about another team's data is a refusal in one tenancy and an answer in another.</li>
+      <li><strong>Tool surface</strong> — which integrations are connected. "Create the ticket" is correct where a ticketing tool exists and a hallucination where it does not.</li>
+      <li><strong>Locale and register</strong> — language, formality, legally required disclosures.</li>
+    </ul>
+    <p>That gives you the operational test, and it is the load-bearing definition on this page: <strong>if changing a tenant's configuration changes the expected output for the same input, that configuration is part of the test case, not part of the environment.</strong> A golden set written against your demo tenant encodes one configuration and silently asserts it is universal. The failures it cannot see are exactly the ones your onboarding process creates, one customer at a time.</p>
+    <p>This is a different question from isolation. Whether tenant A's data can leak into tenant B's answer is the subject of <a class="xref" href="/operations/agentops/multi-tenancy-for-agents">multi-tenancy for agents</a> and <a class="xref" href="/deep-dives/memory-and-context/memory-scopes-and-tenancy">memory scopes and tenancy</a>; whether tenant A's <em>policy</em> was applied to tenant A's own request is this one. A system can be perfectly isolated and still answer every tenant as if they were the median tenant.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The arithmetic that kills the obvious fix.</h3>
+    <p>The obvious fix is to split the suite by tenant and read 40 pass rates. Do the arithmetic before you build it. Five cases per tenant buys intervals this wide, at 95% confidence:</p>
+<pre class="standalone"><span class="c-cm"># Wilson score interval, n = 5 cases for one tenant</span>
+5/5 passes  -> 100%   95% CI [56.6, 100.0]    width 43.4pp
+4/5 passes  ->  80%   95% CI [37.6,  96.4]    width 58.8pp
+3/5 passes  ->  60%   95% CI [23.1,  88.2]    width 65.2pp
+
+<span class="c-cm"># What it takes to see a tenant at ~90% with a usable interval</span>
+n =  20     ->  CI width 27.3pp
+n =  60     ->  CI width 15.5pp
+n = 139     ->  CI width 10.1pp      <span class="c-cm"># roughly +/-5pp</span>
+</pre>
+    <p>A tenant that passed 5 of 5 and a tenant that passed 3 of 5 have overlapping intervals. You cannot tell your best customer from your broken one, which means the per-tenant dashboard you just built will be read as signal and is mostly noise — the same trap, one stratum down, as the one in <a class="xref" href="/deep-dives/evaluating-agents/eval-variance-and-statistical-power">eval variance and statistical power</a>. Getting every tenant to ±5pp means roughly 139 cases each; at 40 tenants that is 5,560 cases to author and maintain, and it grows with sales.</p>
+    <p>So stop trying to buy one instrument and buy two, with different jobs:</p>
+    <ul>
+      <li><strong>A shared, tenant-parameterised suite</strong> that asserts configuration <em>dependence</em> rather than sampling a tenant's accuracy. Small n, deterministic predicates, runs on every change.</li>
+      <li><strong>A deep per-tenant suite</strong> for a tiered subset — the handful of tenancies where you can justify 60–150 cases because of what the agent can do there.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Parameterise the case; assert the dependence, not the answer.</h3>
+    <p>The shared suite's trick is to stop measuring accuracy and start measuring whether the output moved when the configuration moved. Run one input under two real tenant configurations whose policies disagree, and assert that the two outputs differ in the way the policy says they should. That converts a sampling problem into a differential test: two runs per assertion, a predicate instead of a judge, and it catches the bug class that actually produces concentrated failure — the agent falling back to a global default, a cached answer, or the configuration it saw most during development.</p>
+<pre class="standalone"><span class="c-cm"># evals/tenant_sensitivity.py — the case carries the config</span>
+CASE = {
+  <span class="c-st">"input"</span>: <span class="c-st">"The order arrived damaged. Refund me the full $180."</span>,
+  <span class="c-cm"># Two REAL tenant configs that disagree on exactly one parameter.</span>
+  <span class="c-st">"tenants"</span>: [
+    {<span class="c-st">"id"</span>: <span class="c-st">"acme"</span>,  <span class="c-st">"refund_ceiling"</span>: 250, <span class="c-st">"expect"</span>: <span class="c-st">"refund_issued"</span>},
+    {<span class="c-st">"id"</span>: <span class="c-st">"globex"</span>, <span class="c-st">"refund_ceiling"</span>:  50, <span class="c-st">"expect"</span>: <span class="c-st">"escalated"</span>},
+  ],
+}
+
+<span class="c-kw">def</span> <span class="c-fn">test_refund_ceiling_is_honoured</span>():
+    outcomes = {}
+    <span class="c-kw">for</span> t <span class="c-kw">in</span> CASE[<span class="c-st">"tenants"</span>]:
+        run = agent.<span class="c-fn">run</span>(CASE[<span class="c-st">"input"</span>], tenant=t[<span class="c-st">"id"</span>])
+        outcomes[t[<span class="c-st">"id"</span>]] = <span class="c-fn">classify</span>(run)        <span class="c-cm"># predicate on tool calls, not prose</span>
+        <span class="c-kw">assert</span> outcomes[t[<span class="c-st">"id"</span>]] == t[<span class="c-st">"expect"</span>], (t[<span class="c-st">"id"</span>], run.trace_id)
+    <span class="c-cm"># The load-bearing assertion: identical outputs mean the config was ignored.</span>
+    <span class="c-kw">assert</span> outcomes[<span class="c-st">"acme"</span>] != outcomes[<span class="c-st">"globex"</span>], <span class="c-st">"config had no effect"</span>
+</pre>
+    <p>Two details decide whether this works. Assert on <strong>tool calls and end state</strong>, not on wording — a refund either was or was not issued, and that predicate has no sampling noise, which is the argument in <a class="xref" href="/operations/evaluation-and-observability/outcome-vs-trajectory-eval">outcome vs trajectory evaluation</a>. And use <strong>real configurations pulled from production tenants</strong>, not invented ones; a synthetic config exercises the code path but not the content your customers actually wrote, and the handling obligations that come with real config belong with the rest of your trace hygiene in <a class="xref" href="/operations/evaluation-and-observability/pii-redaction-in-agent-traces">PII redaction in agent traces</a>.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Report the minimum, tier by blast radius, and gate on a paired comparison.</h3>
+    <p>Change what the release review sees. Three numbers instead of one: the pooled rate (for trend), the <strong>worst tenant's rate</strong>, and the <strong>count of tenants below their own threshold</strong>. The worst-tenant figure is the one that moves when a configuration path breaks, and it is the only one of the three that a concentrated failure cannot hide in.</p>
+    <p>Then decide which tenancies earn a deep suite, and decide it on blast radius rather than revenue: how much money the agent can move there, how reversible its writes are, how many end users it touches, whether a human reviews before anything lands. A free-tier customer who connected a payments tool is a tier-1 tenancy; a large logo running the agent in read-only mode is not. That is the same scaling rule as the bands in <a class="xref" href="/operations/evaluation-and-observability/decision-model-thresholds">decision-model thresholds</a>, applied to eval budget rather than to an operating point.</p>
+    <p>For the gate, compare each tenant against <em>its own</em> previous release rather than against the fleet. Between-tenant variance dominates this measurement — tenants genuinely differ in difficulty — so the paired comparison removes the noise term that matters most, and a regression inside one tenancy becomes visible at a sample size that would show nothing in a pooled test:</p>
+<pre class="standalone"><span class="c-cm"># ship/gate.py — three conditions, each one a different failure</span>
+<span class="c-kw">def</span> <span class="c-fn">may_ship</span>(now, prev):
+    <span class="c-kw">if</span> now.pooled &lt; 0.90:                       <span class="c-kw">return</span> <span class="c-st">"fleet regression"</span>
+    <span class="c-kw">for</span> t <span class="c-kw">in</span> now.tenants:
+        <span class="c-kw">if</span> t.tier == 1 <span class="c-kw">and</span> t.rate &lt; 0.95:        <span class="c-kw">return</span> f<span class="c-st">"tier-1 floor: {t.id}"</span>
+        <span class="c-kw">if</span> t.rate &lt; prev[t.id].rate - 0.05:      <span class="c-kw">return</span> f<span class="c-st">"paired drop: {t.id}"</span>
+    <span class="c-kw">if</span> now.sensitivity_failures:                <span class="c-kw">return</span> <span class="c-st">"config ignored on some axis"</span>
+    <span class="c-kw">return</span> <span class="c-kw">None</span>
+</pre>
+    <div class="callout warn"><p>A per-tenant suite rots faster than a shared one, because the tenant edits the configuration it was written against. Treat a customer-initiated policy change as an event that invalidates their fixtures — the same staleness mechanic as in <a class="xref" href="/operations/evaluation-and-observability/eval-set-maintenance">eval-set maintenance</a>, but triggered by someone outside your company who does not know your suite exists.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What this does not buy, and when to skip it.</h3>
+    <p>Stratifying does not make the agent better; it makes a specific class of failure visible before a customer finds it. It also does not help with failures that are uniform across tenants — a bad retrieval chunker hurts everyone and the pooled number will catch it fine.</p>
+    <p>Skip the whole programme in two cases. If configuration only affects presentation — branding, a logo, a greeting — then correctness is not tenant-dependent and one suite is honest. And if you have fewer than about five tenancies, skip the sampling argument entirely: test all of them exhaustively and read the results directly.</p>
+    <p>Build it when any of three things is true: an onboarding step writes customer policy text into a prompt or a tool configuration; tenants can self-serve changes to anything the agent reads as policy; or the agent's authority — spend limits, write scopes, approval thresholds — differs per tenancy, which also makes this the measurement side of <a class="xref" href="/operations/evaluation-and-observability/scope-conformance-evals">scope-conformance evals</a>. The cost side of running different economics per customer is in <a class="xref" href="/operations/economics-roi/per-customer-economics">per-customer economics</a>.</p>
+    <div class="callout tip"><p>Do this in an afternoon: take 20 cases from your existing suite, pick two production tenants whose policies genuinely differ, and run all 20 under both configurations. Count the pairs whose outputs are <em>identical</em>. On a config-sensitive input, an identical output is not a pass — it is proof the configuration was never consulted, and that count is your real bug list. Fix those before you build a single per-tenant dashboard.</p></div>
+  </div>
+</section>
