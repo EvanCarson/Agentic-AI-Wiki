@@ -1,0 +1,155 @@
+<p class="lede">NVIDIA 自家文档把压测文章里省掉的那部分说了：KVBM、LMCache、FlexKV 与 HiCache 是<em>互斥的替代方案</em>，不是可以叠起来的层——每个 worker 只能挂一个 connector，叠不起来。仅这一条约束，就把一道采购题变成了一道架构题；而对智能体来说，决定性的那条轴根本不是吞吐。它是前缀必须在两轮之间存活多久、以及哪些 worker 必须能读到它——这意味着给你选 connector 的是你的路由器，而你的压测结果连投票权都还没拿到。</p>
+
+<section>
+  <h2>一眼概览</h2>
+  <p>四种办法让你不必重算一段你已经付过钱的前缀，按被缓存的块能跑多远排序。</p>
+  <table>
+    <thead>
+      <tr><th>项目</th><th>形态</th><th>原生引擎</th><th>可达范围</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>vLLM 自带 offload</td>
+        <td>引擎内的 CPU/NVMe 层</td>
+        <td>vLLM</td>
+        <td>单个进程</td>
+      </tr>
+      <tr>
+        <td>Dynamo KVBM</td>
+        <td>NVIDIA 的块管理器，host / 磁盘 / 对象存储分层</td>
+        <td>Dynamo</td>
+        <td>单节点，外加一个对象层</td>
+      </tr>
+      <tr>
+        <td>LMCache</td>
+        <td>带独立 L2 缓存服务的分层缓存层</td>
+        <td>vLLM</td>
+        <td>整个集群</td>
+      </tr>
+      <tr>
+        <td>Mooncake Store</td>
+        <td>建在传输引擎之上的分布式 KV 存储</td>
+        <td>SGLang HiCache</td>
+        <td>整个集群</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/lmcache-vs-mooncake-vs-kvbm-vs-vllm-native-offload/arch-reach.svg" alt="示意图：服务 worker 在 GPU 显存里持有前缀，把它卸载到主机内存与本地 NVMe，并可选地卸载到一个共享 KV 存储；下一轮只有落在同一个 worker 上时，节点本地的层才算命中，而共享存储在两种情况下都算命中。" width="900" height="500" loading="lazy" />
+    <figcaption>这个决定是在这张图的底部、由你的调度器做出的，而不是在顶部由你的引擎做出的。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>为什么智能体让这件事比聊天机器人难</h2>
+  <p>一次 chat completion 是一个请求。一次智能体运行是一串共享着单调增长前缀的请求：系统提示、工具定义，以及此前每一轮连同它的工具结果。到第八轮，前缀已经是请求的大部分，而新增内容只有几百个 token。如果前缀还在缓存里，你只为增量付 prefill；如果不在，你就为全部内容付 prefill，每一轮，永远。</p>
+  <p>让智能体在结构上与众不同的，是那段<em>间隙</em>。在第 N 轮与第 N+1 轮之间，有一次工具调用、一次沙箱冷启动、一个人在读 diff、一个队列。几秒到几分钟，有时更久。在任何真实的多租户负载下，GPU 显存都不会替你把块跨过那段间隙保留下来——调度器还有别的请求，而你的块是最显然该被淘汰的那些。于是第一轮之后的每一轮都是一道关于分层的问题：那些块有没有落到一个熬过了这段间隙的地方，而接手第 N+1 轮的那个 worker 读不读得到那个地方？</p>
+  <p>这与我们在<a href="/zh/concepts/cache-affinity">缓存亲和性</a>与<a href="/zh/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">智能体循环的 KV 缓存预算</a>里推过的是同一套机制，只不过现在配上了四个真正在干活的实现。</p>
+</section>
+
+<section>
+  <h2>vLLM 自带的 offload——在买任何东西之前都该先量的那条基线</h2>
+  <p>vLLM 有它自己的 CPU 与 NVMe offload，而这是正确的第一步，因为它只花你一个配置开关、不增加任何新的运维面。从 GPU 显存里被淘汰的块落进主机内存、可选地落到本地磁盘，并在同一个引擎进程内按前缀匹配取回。</p>
+  <p>它的限制是架构性的，而不是某个缺失的功能。LMCache 论文的表述是：引擎自带的 offload 是为单节点推理设计的，缺少跨节点传输优化——以运维者而非竞争者的眼光来读这句话，它的意思是：缓存随进程一起死，并且对其他每一个副本都不可见。对一个只服务一个团队智能体的单副本部署，这往往已经是你需要的全部。而对任何在负载均衡器后面有一个以上 worker 的部署，它把你的缓存命中率变成了你路由策略的一项性质。</p>
+  <h3>它在什么时候是正确答案</h3>
+  <p>单节点，或者多节点但会话真正粘滞。如果你能保证第 N+1 轮会回到同一个 worker，那节点本地的层与集群层没有分别，而你给自己省下了一套分布式系统。</p>
+</section>
+
+<section>
+  <h2>Dynamo KVBM——如果你已经在跑 Dynamo，它就是默认选择</h2>
+  <p>KVBM 是 NVIDIA 在 Dynamo 内部自己的 KV 块管理器，带主机内存、磁盘与对象存储分层。NVIDIA 的文档称它为原生选项、也是 Dynamo 下 vLLM 建议的起点，并点名 LMCache、FlexKV 与 HiCache 是你会<em>改用</em>的那些替代方案。</p>
+  <p>随之有两件事。第一，如果 Dynamo 已经是你的服务层，KVBM 是阻力最小的那条路，也是版本兼容性不必你自己追的那一条——这是一项真实的好处，因为这整片领域变得够快，你上个季度读过的那张矩阵现在大概已经不对了。第二，对象存储那一层是有意思的那一列：它是一个节点本地设计里唯一能在 worker 被重新调度到另一台机器后还活下来的东西，只是延迟是对象存储级的而不是 RDMA 级的。</p>
+  <h3>在你定下来之前值得核的那条保留</h3>
+  <p>支持程度按引擎、按层各不相同，而 NVIDIA 之所以发布一张 offload 支持矩阵，恰恰是因为如此。在本文写作时，vLLM 磁盘层的 Dynamo 层映射被描述为仍在进行中。请去读对应你确切引擎与版本的那张矩阵，而不是那句头条；并把任何标着「进行中」的东西当作一个你还得等的功能。</p>
+</section>
+
+<section>
+  <h2>LMCache——生来就是要被共享的那一个</h2>
+  <p>LMCache 是面向 vLLM 的分层 KV 缓存层，并具备其余几个大多不具备的那项性质：一个独立的缓存服务，于是缓存是一个可寻址的服务，而不是某个进程的一项性质。这正是它能熬过引擎重启、也能让一个 worker 的 prefill 被另一个 worker 的 decode 复用的原因。</p>
+  <p>它公开的数字很强，而它们是它自己的——这一点值得直说：该项目报告相对基础 vLLM 与两个商业替代方案，首 token 时间低 1.9–8.1 倍、吞吐高 2.3–14 倍，以及 CPU 到 GPU 的加载带宽 400 Gbps 对 vLLM 原生路径的 88 Gbps。那些是来自一份厂商技术报告的厂商数字，而它们与你的工作负载之间的差距，主要是你命中率的函数——而命中率是你流量的性质，不是这个库的性质。</p>
+  <h3>怎么读一个「吞吐 14 倍」的说法</h3>
+  <p>把它当作<em>缓存命中路径</em>上的一个天花板，而不是你请求混合上的一个加速比。真正要紧的算术是你自己的：命中率 × 省下的 prefill 成本，减去把块取回来的传输成本。一条 400 Gbps 的加载通路只有在块真的在那里时才值 400 Gbps，而块只有在你的路由器把这一轮送到了一个缓存能服务的地方时才在那里。这就是为什么这个比较的诚实版本是下一节里的路由问题，而不是这里的带宽数字。</p>
+</section>
+
+<section>
+  <h2>Mooncake Store——整个生态都倚靠的那个分布式存储</h2>
+  <p>Mooncake 出自月之暗面的服务工作，采用 Apache-2.0，有两个值得区分的组件：一个用于在 RDMA 等链路上搬运块的 Transfer Engine，以及建在它之上的分布式 KV 缓存 Mooncake Store。项目自己的历史记录是 Transfer Engine 于 2024 年 11 月开源、Store 于 2025 年 3 月开源，而 Mooncake 已加入 PyTorch 生态。</p>
+  <p>它在 2026 年末的实际位置，是一个别的系统建在其上的存储层，而不是一个你单独采用的产品。Mooncake Store 作为 SGLang HiCache 的外部存储后端，那里的集成最紧密；vLLM 通过一个 <code>MooncakeStoreConnector</code> 支持它、带基于哈希的前缀缓存；而 LMCache 可以把 Mooncake 当作它的存储后端之一。如果你已经在 SGLang 上，这就是你的路。如果你在 vLLM 上，它既常常是「别的东西底下的一个后端选择」，也常常就是那个「别的东西」本身。</p>
+  <h3>哪种组合是真的，哪种不是</h3>
+  <p>「LMCache 跑在 Mooncake 之上」是一种受支持的组合——一个 connector，以 Mooncake 作为它的存储层。「LMCache 和 KVBM 跑在同一个 worker 上」根本不是一种组合。这个区别要紧，因为前者读起来像叠层、后者读起来也像叠层，而只有一个能成。</p>
+</section>
+
+<section>
+  <h2>横向比较：每个 worker 一个 connector，其余由路由器决定</h2>
+  <figure>
+    <img src="/blogs/lmcache-vs-mooncake-vs-kvbm-vs-vllm-native-offload/data-reach-matrix.svg" alt="矩阵：四个 connector 都能卸载到节点本地的层；LMCache、Mooncake Store 与 Dynamo KVBM 各自提供一个可跨 worker 读取的层（L2 缓存服务、分布式存储、对象层），而 vLLM 自带的 offload 没有；它们各自原生于不同的引擎；而「可叠加」一列全是「否」。" width="900" height="400" loading="lazy" />
+    <figcaption>最后那一列是大家最容易弄错的，而四个的答案都一样。</figcaption>
+  </figure>
+  <h3>互斥这条约束</h3>
+  <p>它们每一个都插进同一个插槽——引擎的 KV connector 接口——而一个 worker 只有一个。不存在任何一种配置，能让 KVBM 卸载出去的块被 LMCache 找到，也不存在任何一种配置，能让你在同一个进程上同时拿到 KVBM 的对象层和 LMCache 的 L2 服务。因此它们之间的任何迁移都是一次冷缓存加一次滚动发布，而不是翻一个开关——这一点值得在你挑「最容易试的那个」之前就知道。</p>
+  <h3>路由决定你的命中率；connector 只决定你的上限</h3>
+  <p>下面这一段才定下架构。如果你的负载均衡器对前缀无感，第 N+1 轮会落到一个任意的 worker 上，而一个节点本地的层就是 0% 命中——你买了一个被自己调度器拦住、无法工作的缓存。有两种自洽的设计，而在它们之间做的选择才是真正的那个决定：</p>
+  <ul>
+    <li><strong>前缀感知路由 + 节点本地层。</strong>按前缀哈希路由，让同一个会话回到同一个 worker，然后让最便宜的那个 connector 去管深度。性能最高，因为一次命中就是一次本地读。它只在一处脆弱：一个 worker 丢失或一次再平衡，就会让那个会话的缓存蒸发，而你的尾延迟会把它显示出来。</li>
+    <li><strong>任意路由 + 共享存储。</strong>让调度器去调度，并让每个 worker 都能读到每一个块。零件更多，每次命中是一次网络读而不是一次内存读，而你的缓存策略与你的自动扩缩之间的耦合要小得多。这是能熬过<a href="/zh/operations/agentops/long-lived-sessions-and-deploys">在一个长命会话中途做发布</a>的那种设计。</li>
+  </ul>
+  <p>团队之所以先去抓 connector 的比较，是因为那是有压测数据的那一部分。而路由决策位于这一切的上游，并且它也是你今天就能测、且不需要任何新依赖的那一部分：按轮记录前缀哈希与 worker ID，算一算有多少比例的第 N+1 轮请求落在了服务第 N 轮的那个 worker 上。如果这个数字很低，你的第一处修复是路由器。</p>
+  <h3>它对你的账单做了什么，又没做什么</h3>
+  <p>offload 省的是 prefill 计算、降的是首 token 时间；它并不减少你上下文里的 token。减少上下文的杠杆在上游，在<a href="/zh/deep-dives/memory-and-context/context-compaction">压缩</a>里，以及在你究竟允许多少工具输出进来这件事上。请把它们当作归属不同主人的互补品——一个是服务侧决策，另一个是智能体设计决策——并对任何把「一段更短的提示本来也能带来的节省」记在缓存账上的成本模型保持怀疑。<a href="/zh/operations/economics-roi/fewer-tokens-vs-cheaper-tokens">更少的 token 对更便宜的 token</a> 是上一层里同一个陷阱。</p>
+</section>
+
+<section>
+  <h2>什么时候选哪个</h2>
+  <table>
+    <thead>
+      <tr><th>情形</th><th>选</th><th>为什么</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>单副本，或者粘滞会话由你掌控</td><td>vLLM 自带</td><td>粘滞路由能用到的也只有节点本地层；不多一个服务</td></tr>
+      <tr><td>已经在 Dynamo 上做服务</td><td>KVBM</td><td>NVIDIA 的原生选项；版本兼容性是他们的问题</td></tr>
+      <tr><td>vLLM 集群、任意路由、副本很多</td><td>LMCache</td><td>独立缓存服务是唯一能服务另一个 worker 的形态</td></tr>
+      <tr><td>已经在 SGLang 上</td><td>经 HiCache 用 Mooncake Store</td><td>集成最紧；也是引擎自己写在文档里的那条路</td></tr>
+      <tr><td>「两个都上，图个保险」</td><td>都不要——选一个</td><td>它们占着同一个 connector 插槽；不存在叠起来的配置</td></tr>
+    </tbody>
+  </table>
+  <p>还有一种情形答案是「以上皆非」：如果你消费的是托管 API 而不是自己跑引擎，那这整层都是提供方的，而你对应的杠杆是提示缓存加上让前缀保持字节稳定。在会话中途改一个工具定义，会让提供方侧的前缀缓存失效，其确定程度与一次重新调度让本地缓存失效完全一样。</p>
+</section>
+
+<section class="faq">
+  <h2>常见问题</h2>
+  <h3>我能同时跑 LMCache 和 KVBM 来多拿几层吗？</h3>
+  <p>不能。NVIDIA 的文档把 KVBM、LMCache、FlexKV 与 HiCache 当作互斥的替代方案、而不是可以叠起来的缓存层，因为每一个都占着某个 worker 上引擎那唯一一个 KV connector 插槽。不过你可以用 LMCache 并把 Mooncake Store 作为它的存储后端——那是「一个 connector 下面挂一个分布式层」，与「两个 connector」是不同的事。</p>
+  <h3>KV offload 对智能体有用，还是只对聊天机器人有用？</h3>
+  <p>对智能体更有用，因为智能体的一次运行每轮都在重发一段不断增长的前缀，而一次 chat completion 只发一次。难点在两轮之间那段间隙：在真实负载下，GPU 显存不会替你把块跨过一次工具调用保留下来，所以收益完全取决于一个熬过来的层，能不能被接手下一轮的那个 worker 读到。</p>
+  <h3>命中率要多高这件事才回本？</h3>
+  <p>没有一个普适的数字，因为节省等于命中率乘以你避免掉的 prefill，再减去把块加载回来的传输成本。请直接去量：按轮记录前缀哈希与 worker ID，算出第 N+1 轮有多少比例落在一个能服务那段缓存前缀的 worker 上，再把省下的 prefill token 与你要新增的那一层的运维成本放在一起比。</p>
+  <h3>Mooncake 只能给 SGLang 用吗？</h3>
+  <p>不是。它在那里集成最紧——Mooncake Store 是 SGLang HiCache 的一个外部后端——但该项目也报告了一个带基于哈希前缀缓存的 vLLM connector，而 LMCache 可以把 Mooncake 当作存储后端。它是一个若干系统建在其上的存储，而不是一个单引擎专属的功能。</p>
+  <h3>我应该先修路由，还是先加共享缓存？</h3>
+  <p>几乎总是先修路由。前缀感知路由是对一个组件的改动、不新增任何有状态服务，而且它会抬高你已有的那一层的命中率。共享存储是在你刻意不想让缓存策略与调度耦合时的正确答案——比如因为发布与自动扩缩在不停地把工作在 worker 之间搬来搬去。</p>
+  <h3>它们能降低我的 token 账单吗？</h3>
+  <p>不能直接降。它们在命中时降低 prefill 计算与首 token 时间；你上下文里的 token 数量毫无变化。真正缩小上下文的杠杆是上下文压缩和少放进工具输出，而那是智能体设计决策，不是服务决策。</p>
+</section>
+
+<section>
+  <h2>延伸阅读</h2>
+  <h3>本站：</h3>
+  <ul>
+    <li><a href="/zh/concepts/cache-affinity">缓存亲和性</a> —— 为什么是路由、而不是缓存，定下了你的命中率。</li>
+    <li><a href="/zh/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">智能体循环的 KV 缓存预算</a> —— 这一切背后的按轮算术。</li>
+    <li><a href="/zh/operations/agentops/self-hosted-inference-for-agents">自托管推理与智能体</a> —— 引擎归你时你接下了什么。</li>
+    <li><a href="/zh/operations/agentops/serving-agent-traffic">服务智能体流量</a> —— 让智能体难服务的那种调度形状。</li>
+    <li><a href="/zh/operations/agentops/long-lived-sessions-and-deploys">长命会话与发布</a> —— 共享存储真正要应对的那个场景。</li>
+    <li><a href="/zh/operations/economics-roi/fewer-tokens-vs-cheaper-tokens">更少的 token 对更便宜的 token</a> —— 上一层里同一个权衡。</li>
+  </ul>
+  <h3>项目来源：</h3>
+  <ul>
+    <li><a href="https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/offloading-support-matrix">Dynamo offloading support matrix</a> —— 按引擎、按层的那张表，以及「这些 connector 是互斥替代方案」这句话的出处。</li>
+    <li><a href="https://docs.nvidia.com/dynamo/dev/cli/model-deployment/kv-cache-offloading">Dynamo KV cache offloading</a> —— KVBM 的分层与配置。</li>
+    <li><a href="https://arxiv.org/abs/2510.09665">LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference</a> —— 该项目自己的技术报告，也是上文吞吐与带宽数字的来源。</li>
+    <li><a href="https://github.com/kvcache-ai/Mooncake">kvcache-ai/Mooncake</a> —— Transfer Engine 与 Mooncake Store，以及集成历史。</li>
+    <li><a href="https://pytorch.org/blog/mooncake-joins-pytorch-ecosystem/">Mooncake joins the PyTorch ecosystem</a> —— 治理背景。</li>
+    <li><a href="https://docs.vllm.ai/">vLLM 文档</a> —— 自带的 CPU/NVMe offload 这条基线。</li>
+  </ul>
+</section>
