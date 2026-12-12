@@ -1,0 +1,114 @@
+<section class="phase">
+  <div class="phase-num">N15</div>
+  <div class="week">Deep Dive · Reasoning &amp; Test-Time Compute</div>
+  <h2>Reusing a previous run's reasoning is a conditioning decision wearing a cache's clothes.</h2>
+  <p class="goal">Retrieval-of-Thought (Ahmed et al., ICLR 2026) reports up to 40% fewer output tokens, 82% lower inference latency and 59% lower cost by retrieving prior reasoning steps and assembling them into a template for the new problem — numbers that make reasoning reuse look like prompt caching with better margins. It is not prompt caching. A retrieved thought enters the context as an assertion the model treats as its own, so the saving lands on the procedure and the risk lands on the answer. Reuse pays where the stored material is a <em>method</em> that gets re-executed, and quietly fails where it is a <em>conclusion</em> that can only be believed. Decide which one you are storing before you build the store.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Four things get called "reusing reasoning", and they fail in opposite directions.</h3>
+
+    <p>The word covers a KV-cache optimisation and an epistemic gamble, so sort them before arguing about which to turn on.</p>
+
+    <ul>
+      <li><strong>Prefix / KV reuse.</strong> The provider or your serving stack reuses the processed tokens of an identical prefix. The key is exact, the semantics are untouched, and a miss costs you nothing but the normal price. It cannot change an answer. Turn it on everywhere and stop thinking about it — <a class="xref" href="/concepts/cache-affinity">cache affinity</a> and <a class="xref" href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV-cache budgeting</a> cover the mechanics.</li>
+      <li><strong>Answer reuse (semantic caching).</strong> You embed the request, find a near neighbour, and return its stored answer without calling the model. The model never runs, so the failure is visible in principle — you returned a previous answer — and the risk is a false positive on the similarity threshold. This is <a class="xref" href="/concepts/semantic-caching">semantic caching</a>, and it is a retrieval system with a false-positive budget.</li>
+      <li><strong>Method reuse.</strong> You store the <em>procedure</em> a successful run worked out — the join, the sequence of tool calls, the decomposition — and hand it to a fresh run as a starting template. The model still does the work; what it skips is rediscovering the shape of the work.</li>
+      <li><strong>Conclusion reuse.</strong> You store intermediate findings — "the active-plan table is <code class="inline">subscriptions</code>", "internal plans are 7 and 12", "this customer is on the legacy tier" — and inject them so the model does not re-derive them. The model runs, produces fresh-looking reasoning, and that reasoning rests on a fact nobody rechecked.</li>
+    </ul>
+
+    <p>Only the fourth is genuinely new risk, and it is the one that arrives by accident, because a trace does not come labelled. A reasoning trace from a successful run is a braid of method and conclusion in the same prose, and a retriever pulling "relevant prior thoughts" pulls both. That is the fact the rest of this page is about.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>What the published result actually measures, and the arbitrage underneath it.</h3>
+
+    <p>Retrieval-of-Thought stores prior reasoning steps as a graph with sequential edges (this step followed that one) and semantic edges (these steps are about the same thing), then at inference retrieves query-relevant nodes and uses a reward-guided traversal to assemble a problem-specific template that conditions generation. The reported headline across the authors' evaluation is up to 40% fewer output tokens, up to 82% lower latency and up to 59% lower cost at maintained accuracy, with prompt length growing only slightly. A related figure is more diagnostic than the cost one: path switches — the model abandoning one line of reasoning for another — fall by up to 81.8% on Qwen3-0.6B, and a latency gain of around 8.5% persists at the 14B scale.</p>
+
+    <p>Read those two numbers together and the mechanism is clear. The saving is not compression; it is <em>less floundering</em>. The template removes the exploratory phase in which the model tries three framings before committing, which is also where small models spend most of their budget — hence an 80%-plus reduction in path switching on a 0.6B model and a single-digit latency gain on a 14B one. The intervention is strongest exactly where the model was weakest at choosing a framing, and it fades as the model gets better at choosing one on its own.</p>
+
+    <p>The economics behind it are durable even if the percentages are not. Output tokens cost a multiple of input tokens at every major provider, so converting generated reasoning into retrieved context is a price arbitrage before it is an accuracy intervention — you move work from the expensive meter to the cheap one. That framing also tells you when the arbitrage stops working: if your prompt is already long and your output is short, the ratio that pays for this is gone, which is the same arithmetic that governs <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/inference-time-scaling">inference-time scaling</a>.</p>
+
+    <div class="callout warn">
+      <p>Treat the percentages as the authors' own, because they are. At least one public review of the paper notes that the headline figures are presented without named benchmarks, run counts, error bars, or an explicit control for the prompt-length effect of the retrieved context. The mechanism is credible and the direction is probably right; the magnitude is a claim you should reproduce on your own traffic before it appears in a business case. <a class="xref" href="/deep-dives/evaluating-agents/budget-matched-evaluation">Budget-matched evaluation</a> is how you would do that honestly — compare reuse against a no-reuse baseline at equal spend, not at equal settings.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>A retrieved thought is an assertion in the model's own voice, and that is the failure.</h3>
+
+    <p>When you inject prior reasoning, you are not giving the model a reference it will cite and evaluate. You are giving it text that occupies the position its own reasoning would occupy, and models do not treat that position sceptically — it is the position of things already established. The practical consequence is that a stale or wrong retrieved step does not produce a hedged answer or a visible contradiction. It produces a fresh, fluent, internally consistent chain of reasoning that happens to be built on a false premise, and the trace will look like a good trace.</p>
+
+    <p>Compare that to the other two reuse modes and the asymmetry is stark. A semantic-cache false positive returns a previous answer, and an evaluator sampling outputs can catch it. A KV-cache hit cannot be wrong at all. A bad retrieved thought is undetectable from the output, because the output is new. You have added an input channel with the authority of the model's own reasoning and none of the provenance of retrieval — which is precisely the condition <a class="xref" href="/concepts/context-taint-tracking">context taint tracking</a> exists to prevent, and the same structural problem as <a class="xref" href="/deep-dives/memory-and-context/memory-poisoning-defenses">memory poisoning</a> with an internal rather than adversarial cause.</p>
+
+    <p>The worked example, from an analytics agent that had a good run on Tuesday:</p>
+
+<pre class="standalone"><span class="c-cm"># A trace from a successful run. Two kinds of sentence, one paragraph.</span>
+
+<span class="c-cm"># (a) METHOD — re-executable, and it fails loudly if wrong</span>
+To get monthly recurring revenue, join subscriptions to plans on plan_id,
+keep status = 'active', drop internal plans, and sum amount_cents / 100.
+
+<span class="c-cm"># (b) CONCLUSION — believed, and it fails silently if stale</span>
+The internal plans are plan_id 7 and 12.
+
+<span class="c-cm"># Thursday: finance adds plan_id 19, an internal pilot tier.</span>
+<span class="c-cm"># Reusing (a): the agent writes SQL, asks which plans are internal, gets 3 rows. Correct.</span>
+<span class="c-cm"># Reusing (b): the agent writes SQL that excludes 7 and 12, reports MRR</span>
+<span class="c-cm">#   inflated by the pilot, and shows a clean, confident derivation.</span></pre>
+
+    <p>Nothing in the second run looks wrong. No tool errored, no constraint was violated, the arithmetic is right. The number is wrong because a sentence that was a measurement on Tuesday was reused as a definition on Thursday. That is the entire risk of reasoning reuse, and it does not show up in a latency chart.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The admission test: store what gets re-executed, drop what gets believed.</h3>
+
+    <p>You cannot ask a retriever to be careful about this, because relevance scoring has no opinion about epistemic type. You have to decide at write time. One question does almost all the work:</p>
+
+    <p><strong>If this stored step were wrong, would the new run find out?</strong> If yes, store it — the run will re-run the query, the test will fail, the tool will error, the constraint will be violated. If no, it is a fact you are asserting on the model's behalf, and it belongs in a retrieval corpus with a source and a freshness check, not in a thought store.</p>
+
+    <p>That test sorts a trace cleanly in practice:</p>
+
+    <ul>
+      <li><strong>Admit decompositions.</strong> "Break this into: identify the cohort, compute the baseline, compute the delta, sanity-check against the total." Wrong decompositions produce visibly bad plans, and the model can abandon one.</li>
+      <li><strong>Admit tool sequences and their argument shapes.</strong> "Call <code class="inline">search_orders</code> with the customer ID first, then <code class="inline">get_shipment</code> per order." A wrong sequence errors or returns nothing. This is the overlap with <a class="xref" href="/deep-dives/tool-capability-design/examples-in-the-tool-definition">examples in the tool definition</a> — a reused sequence is a few-shot example you harvested instead of writing.</li>
+      <li><strong>Admit failure knowledge.</strong> "The vendor's bulk endpoint 429s above 50 IDs; page it." Negative procedural knowledge is the highest-value, lowest-risk thing in a trace, and the reason <a class="xref" href="/deep-dives/memory-and-context/remembering-what-failed">remembering what failed</a> is a separate discipline.</li>
+      <li><strong>Reject entity-specific facts, IDs, thresholds and counts.</strong> Every one of them is a measurement with an expiry date and no visible failure mode.</li>
+      <li><strong>Reject the final answer and anything downstream of it.</strong> If you want answer reuse, build a semantic cache deliberately and give it a threshold you evaluated; do not get it accidentally through a thought store.</li>
+    </ul>
+
+    <p>Implementing the test is less work than it sounds, because you are not classifying free text at retrieval time — you are choosing what a successful run writes down. The cheapest version is a structured write path: the run emits a procedure object (steps, tools, argument shapes, known failure modes) rather than its prose trace, and the prose trace is never the thing that gets retrieved. <a class="xref" href="/deep-dives/memory-and-context/memory-write-path-architectures">Memory write-path architectures</a> covers the general form; the reasoning-specific variant is simply that the write path must strip conclusions.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>A thought store is a memory store, so it inherits supersession, tenancy and drift.</h3>
+
+    <p>Teams build reasoning reuse as an inference optimisation and operate it as a cache, which means it gets none of the controls a memory system gets. It needs all of them.</p>
+
+    <ul>
+      <li><strong>Supersession, not accumulation.</strong> A procedure that was right against last quarter's schema is now a confidently wrong template, and it will keep being retrieved because it is still the nearest neighbour. Nothing evicts it except a rule that something newer replaces it — see <a class="xref" href="/deep-dives/memory-and-context/forgetting-and-supersession">forgetting and supersession</a>.</li>
+      <li><strong>Invalidation keyed on the world, not on time.</strong> A TTL is a guess. The useful keys are the things the procedure depends on: schema version, tool version, prompt version, model version. When a tool's schema changes, every stored procedure that calls it is suspect, which is the same dependency graph as <a class="xref" href="/operations/agentops/changing-a-tool-schema">changing a tool schema</a> and <a class="xref" href="/deep-dives/retrieval-and-rag/index-freshness-and-invalidation">index freshness</a>.</li>
+      <li><strong>Tenancy by construction.</strong> A procedure learned on one customer's data can encode that customer's shape. If the store is shared, you have built a cross-tenant inference channel; <a class="xref" href="/deep-dives/memory-and-context/memory-scopes-and-tenancy">memory scopes and tenancy</a> is the partitioning question, and the default answer for a thought store should be per-tenant unless the procedure is provably generic.</li>
+      <li><strong>Model changes invalidate templates asymmetrically.</strong> The gain comes from suppressing exploration, so a stronger model gains less and may be actively constrained — a template harvested from a small model can hold a large one to a worse framing. Re-measure on every model upgrade rather than assuming the win carries, for the same reason <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/inverse-scaling-in-test-time-compute">inverse scaling</a> makes effort part of model identity.</li>
+    </ul>
+
+    <p>The one metric that tells you whether the system is healthy is a pair, and it has to be a pair: <strong>reuse rate</strong> (what fraction of runs got a template) against <strong>accuracy delta on a held-out set at matched spend</strong>. Reuse rate alone always looks like success — it goes up as the store fills. A rising reuse rate with a flat-to-negative accuracy delta is the signature of a store that has started serving stale conclusions, and it is the only early warning you get, because every individual trace will look fine.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>The honest trade-off.</h3>
+
+    <p><strong>Reasoning reuse converts expensive output tokens into cheap input tokens by removing the model's exploratory phase — and it pays in proportion to how much of that phase was waste rather than work.</strong> On a small model doing a familiar, repetitive task shape, most of it is waste and the saving is large and safe. On a strong model doing genuinely varied work, there is less floundering to remove and the template starts costing you the better framing the model would have found. In both cases the risk is identical and sits entirely in what you chose to store: a procedure the next run re-executes is cheap to be wrong about, and a conclusion the next run inherits is not.</p>
+
+    <div class="callout tip">
+      <p>Start here, in this order. Turn on prefix caching first and measure what is left — it is free and it removes the only reuse that cannot be wrong. Then, if your traffic has a repetitive task shape, build a <em>procedure</em> store with a structured write path that cannot emit entity facts, IDs or counts, keyed for invalidation on schema, tool and model version rather than on a TTL, and scoped per tenant. Evaluate it at matched spend against no reuse, and ship the pair of metrics — reuse rate and held-out accuracy delta — on the same dashboard, because the first one rises on its own and the second one is the only one that would tell you to stop. If you cannot build the structured write path, do not retrieve raw traces as a substitute: that is the version of this idea that saves 40% and silently buys a class of error you cannot see.</p>
+    </div>
+
+    <p>Related: <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/sleep-time-compute">sleep-time compute</a> for doing the thinking before the question instead of after, <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/tree-and-graph-of-thought">tree and graph of thought</a> for what the exploratory phase was actually for, <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/carrying-reasoning-across-tool-calls">carrying reasoning across tool calls</a> for reuse inside a single run, <a class="xref" href="/concepts/semantic-caching">semantic caching</a> for reusing the answer deliberately, and <a class="xref" href="/concepts/generator-verifier-gap">the generator-verifier gap</a> for why a re-executable procedure is a safer thing to store than a conclusion.</p>
+  </div>
+</section>

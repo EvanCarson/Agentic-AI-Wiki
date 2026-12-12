@@ -1,0 +1,155 @@
+<p class="lede">NVIDIA's own documentation says the part the benchmark posts leave out: KVBM, LMCache, FlexKV and HiCache are <em>alternatives</em>, not layers — one connector per worker, and you cannot stack them. That single constraint turns a shopping decision into an architecture decision, and for an agent the deciding axis is not throughput at all. It is how long the prefix has to survive between turns and which workers have to be able to read it, which means your router picks your connector before your benchmark gets a vote.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Four ways to stop recomputing a prefix you already paid for, ordered by how far the cached blocks can travel.</p>
+  <table>
+    <thead>
+      <tr><th>Project</th><th>Shape</th><th>Native engine</th><th>Reach</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>vLLM built-in offload</td>
+        <td>In-engine CPU/NVMe tier</td>
+        <td>vLLM</td>
+        <td>One process</td>
+      </tr>
+      <tr>
+        <td>Dynamo KVBM</td>
+        <td>NVIDIA's block manager, host / disk / object tiers</td>
+        <td>Dynamo</td>
+        <td>Node, plus an object tier</td>
+      </tr>
+      <tr>
+        <td>LMCache</td>
+        <td>Tiered cache layer with a standalone L2 server</td>
+        <td>vLLM</td>
+        <td>Cluster</td>
+      </tr>
+      <tr>
+        <td>Mooncake Store</td>
+        <td>Distributed KV store over a transfer engine</td>
+        <td>SGLang HiCache</td>
+        <td>Cluster</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/lmcache-vs-mooncake-vs-kvbm-vs-vllm-native-offload/arch-reach.svg" alt="Diagram: a serving worker holds the prefix in GPU memory, offloads it to host RAM and local NVMe, and optionally to a shared KV store; the next turn is a cache hit on a node-local tier only if it lands on the same worker, and a hit on the shared store either way." width="900" height="500" loading="lazy" />
+    <figcaption>The decision is made at the bottom of this diagram, by your scheduler, not at the top by your engine.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Why an agent makes this harder than a chatbot</h2>
+  <p>A chat completion is one request. An agent run is a sequence of requests that share a monotonically growing prefix: system prompt, tool definitions, and every prior turn with its tool results. By turn eight the prefix is most of the request and the new content is a few hundred tokens. If the prefix is still cached, you pay prefill on the delta; if it is not, you pay prefill on everything, every turn, forever.</p>
+  <p>What makes agents structurally different is the <em>gap</em>. Between turn N and turn N+1 there is a tool call, a sandbox cold start, a human reading a diff, a queue. Seconds to minutes, sometimes longer. GPU memory will not hold your blocks across that gap under any real multi-tenant load — the scheduler has other requests and your blocks are the obvious thing to evict. So every turn after the first is a question about tiers: did the blocks land somewhere that survived the gap, and can the worker that picked up turn N+1 read that somewhere?</p>
+  <p>This is the same mechanic we worked through in <a href="/concepts/cache-affinity">cache affinity</a> and <a href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV-cache budgeting for agent loops</a>, now with the four implementations that actually do the work.</p>
+</section>
+
+<section>
+  <h2>vLLM's built-in offload — the baseline you should measure before buying anything</h2>
+  <p>vLLM has its own CPU and NVMe offloading, and it is the right first move because it costs you a config flag and no new operational surface. Blocks evicted from GPU memory land in host RAM, optionally on local disk, and come back on a prefix match within the same engine process.</p>
+  <p>Its limit is architectural rather than a missing feature. The LMCache paper's framing is that engine-native offloading is designed for single-node inference and lacks cross-node transfer optimisation — which, read as an operator rather than as a competitor, means: the cache dies with the process and is invisible to every other replica. For a single-replica deployment serving one team's agents, that is frequently all you need. For anything with more than one worker behind a load balancer, it converts your cache hit rate into a property of your routing.</p>
+  <h3>Where it is the correct answer</h3>
+  <p>One node, or many nodes with genuinely sticky sessions. If you can guarantee turn N+1 reaches the same worker, a node-local tier is indistinguishable from a cluster one and you have saved yourself a distributed system.</p>
+</section>
+
+<section>
+  <h2>Dynamo KVBM — the default if you are already running Dynamo</h2>
+  <p>KVBM is NVIDIA's own KV block manager inside Dynamo, with host memory, disk and object-storage tiers. NVIDIA's documentation calls it the native option and the suggested starting point for vLLM under Dynamo, and names LMCache, FlexKV and HiCache as the alternatives you would pick <em>instead</em>.</p>
+  <p>Two things follow. First, if Dynamo is already your serving layer, KVBM is the path of least resistance and the one whose version compatibility you will not have to track yourself — a real benefit, because this whole area moves fast enough that a matrix you read last quarter is probably wrong. Second, the object-storage tier is the interesting column: it is the one thing in a node-local design that survives a worker being rescheduled onto a different machine, at object-storage latency rather than RDMA latency.</p>
+  <h3>The caveat worth checking before you commit</h3>
+  <p>Support is uneven per engine and per tier, and NVIDIA publishes an offloading support matrix precisely because of that. At the time of writing, Dynamo tier mapping for vLLM disk tiers is described as in progress. Read the matrix for your exact engine and version rather than the headline, and treat anything marked in-progress as a feature you will be waiting for.</p>
+</section>
+
+<section>
+  <h2>LMCache — the one built to be shared</h2>
+  <p>LMCache is a tiered KV cache layer for vLLM with the property the others mostly lack: a standalone cache server, so the cache is an addressable service rather than a property of a process. That is what makes it survive an engine restart and makes one worker's prefill reusable by another worker's decode.</p>
+  <p>Its published numbers are strong and they are its own, which is worth stating plainly: the project reports 1.9–8.1× lower time-to-first-token and 2.3–14× higher throughput against basic vLLM and two commercial alternatives, and CPU-to-GPU loading bandwidth of 400 Gbps against vLLM's native path at 88 Gbps. Those are vendor figures from a vendor tech report, and the gap between them and your workload is mostly a function of your hit rate, which is a property of your traffic rather than of the library.</p>
+  <h3>How to read a 14× throughput claim</h3>
+  <p>Treat it as a ceiling on the <em>cache-hit path</em>, not a speedup on your request mix. The arithmetic that matters is your own: hit rate × prefill cost avoided, minus the transfer cost of pulling blocks back. A 400 Gbps load path is only worth 400 Gbps if the blocks are there, and the blocks are only there if your router sent the turn somewhere the cache can serve. This is why the honest version of the comparison is the routing question in the next section and not the bandwidth number here.</p>
+</section>
+
+<section>
+  <h2>Mooncake Store — the distributed store the ecosystem leans on</h2>
+  <p>Mooncake comes out of Moonshot AI's serving work and is Apache-2.0, with two components worth distinguishing: a Transfer Engine for moving blocks over RDMA and friends, and Mooncake Store, a distributed KV cache built on top of it. The project's own history has the Transfer Engine open-sourced in November 2024 and the Store in March 2025, and Mooncake joined the PyTorch ecosystem.</p>
+  <p>Its practical position in late 2026 is that of a storage layer other systems build on rather than a product you adopt alone. Mooncake Store serves as an external backend in SGLang's HiCache, which is where the integration is tightest; vLLM features it through a <code>MooncakeStoreConnector</code> with hash-based prefix caching; and LMCache can use Mooncake as one of its storage backends. If you are already on SGLang, this is your path. If you are on vLLM, it is a backend choice underneath something else as often as it is the something else.</p>
+  <h3>The composition that is real versus the one that is not</h3>
+  <p>"LMCache on top of Mooncake" is a supported composition — one connector, with Mooncake as its storage tier. "LMCache and KVBM on the same worker" is not a composition at all. The distinction matters because the first reads like stacking and the second reads like stacking, and only one of them works.</p>
+</section>
+
+<section>
+  <h2>Cross-cutting: one connector per worker, and the router decides the rest</h2>
+  <figure>
+    <img src="/blogs/lmcache-vs-mooncake-vs-kvbm-vs-vllm-native-offload/data-reach-matrix.svg" alt="Matrix: all four connectors offload to node-local tiers; LMCache, Mooncake Store and Dynamo KVBM expose a cross-worker tier (an L2 server, a distributed store, an object tier) while vLLM's built-in offload does not; each is native to a different engine; and the stackability column is uniformly no." width="900" height="400" loading="lazy" />
+    <figcaption>The last column is the one people get wrong, and it is the same answer for all four.</figcaption>
+  </figure>
+  <h3>The exclusivity constraint</h3>
+  <p>Every one of these plugs into the same slot — the engine's KV connector interface — and a worker has one. There is no configuration in which blocks offloaded by KVBM are found by LMCache, or in which you get KVBM's object tier and LMCache's L2 server on the same process. Any migration between them is therefore a cold cache plus a rollout, not a flag flip, which is worth knowing before you pick the one that is easiest to try.</p>
+  <h3>Routing sets your hit rate; the connector only sets your ceiling</h3>
+  <p>Here is the part that decides the architecture. If your load balancer is prefix-unaware, turn N+1 lands on an arbitrary worker and a node-local tier is a 0% hit — you have bought a cache that your scheduler prevents from working. Two coherent designs exist, and the choice between them is the actual decision:</p>
+  <ul>
+    <li><strong>Prefix-aware routing plus a node-local tier.</strong> Route on a hash of the prefix so the same conversation returns to the same worker, then let the cheapest connector handle depth. Highest performance, because a hit is a local read. Fragile in exactly one way: a worker loss or a rebalance evaporates that conversation's cache, and your tail latency shows it.</li>
+    <li><strong>Arbitrary routing plus a shared store.</strong> Let the scheduler schedule, and make every worker able to read every block. More moving parts, a network read instead of a memory read on every hit, and far less coupling between your cache strategy and your autoscaler. This is the design that survives <a href="/operations/agentops/long-lived-sessions-and-deploys">a deploy in the middle of a long-lived session</a>.</li>
+  </ul>
+  <p>Teams reach for the connector comparison first because it is the part with benchmarks. The routing decision is upstream of all of it, and it is also the part you can measure today with no new dependency: log the prefix hash and the worker ID per turn, and compute what fraction of turn N+1 requests landed on the worker that served turn N. If that number is low, your first fix is the router.</p>
+  <h3>What this does and does not do for your bill</h3>
+  <p>Offloading saves prefill compute and reduces time-to-first-token; it does not reduce the tokens in your context. The lever that reduces the context is upstream, in <a href="/deep-dives/memory-and-context/context-compaction">compaction</a> and in how much tool output you admit at all. Treat these as complements with different owners — one is a serving decision, the other is an agent-design decision — and be suspicious of a cost model that credits the cache for savings a shorter prompt would have delivered anyway. <a href="/operations/economics-roi/fewer-tokens-vs-cheaper-tokens">Fewer tokens versus cheaper tokens</a> is the same trap one layer up.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Pick</th><th>Why</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Single replica, or sticky sessions you control</td><td>vLLM built-in</td><td>A node-local tier is all a sticky route can use; no new service</td></tr>
+      <tr><td>Already serving on Dynamo</td><td>KVBM</td><td>NVIDIA's native option; version compatibility is their problem</td></tr>
+      <tr><td>vLLM fleet, arbitrary routing, many replicas</td><td>LMCache</td><td>A standalone cache server is the only shape that serves a different worker</td></tr>
+      <tr><td>Already on SGLang</td><td>Mooncake Store via HiCache</td><td>Tightest integration; the path the engine itself documents</td></tr>
+      <tr><td>You want "both for safety"</td><td>Neither — pick one</td><td>They occupy the same connector slot; there is no stacked configuration</td></tr>
+    </tbody>
+  </table>
+  <p>And one situation where the answer is none of them: if you are consuming a hosted API rather than running an engine, this entire layer is the provider's, and your equivalent lever is prompt caching plus keeping the prefix byte-stable. Changing a tool definition mid-conversation invalidates a provider-side prefix cache exactly as surely as a reschedule invalidates a local one.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Can I run LMCache and KVBM together for more tiers?</h3>
+  <p>No. NVIDIA's documentation treats KVBM, LMCache, FlexKV and HiCache as alternatives rather than cache layers to stack, because each one occupies the engine's single KV connector slot on a worker. You can, however, run LMCache with Mooncake Store as its storage backend — that is one connector with a distributed tier underneath, which is a different thing from two connectors.</p>
+  <h3>Does KV offloading help an agent, or only a chatbot?</h3>
+  <p>It helps an agent more, because an agent run re-sends a growing prefix on every turn while a chat completion sends it once. The catch is the gap between turns: GPU memory will not hold the blocks across a tool call under real load, so the benefit depends entirely on whether a surviving tier is reachable from whichever worker picks up the next turn.</p>
+  <h3>What hit rate do I need before this pays for itself?</h3>
+  <p>There is no universal number, because the saving is hit rate times the prefill you avoid, minus the transfer cost of loading blocks back. Measure it directly instead: log the prefix hash and worker ID per turn, compute how often turn N+1 reaches a worker that can serve the cached prefix, and compare prefill tokens saved against the operational cost of the tier you would add.</p>
+  <h3>Is Mooncake only for SGLang?</h3>
+  <p>No. The integration is tightest there — Mooncake Store is an external backend in SGLang's HiCache — but the project also reports a vLLM connector with hash-based prefix caching, and LMCache can use Mooncake as a storage backend. It is a store that several systems build on rather than a single-engine feature.</p>
+  <h3>Should I fix routing or add a shared cache first?</h3>
+  <p>Routing, almost always. Prefix-aware routing is a change in one component with no new stateful service, and it raises the hit rate of whatever tier you already have. A shared store is the right answer when you deliberately do not want cache strategy coupled to scheduling — for instance because deploys and autoscaling move work between workers constantly.</p>
+  <h3>Do these reduce my token bill?</h3>
+  <p>Not directly. They reduce prefill compute and time-to-first-token on a hit; the number of tokens in your context is unchanged. Context compaction and admitting less tool output are the levers that shrink the context itself, and they are agent-design decisions rather than serving ones.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/concepts/cache-affinity">Cache affinity</a> — why routing, not caching, sets your hit rate.</li>
+    <li><a href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV-cache budgeting for agent loops</a> — the per-turn arithmetic behind all of this.</li>
+    <li><a href="/operations/agentops/self-hosted-inference-for-agents">Self-hosted inference for agents</a> — what you take on when the engine is yours.</li>
+    <li><a href="/operations/agentops/serving-agent-traffic">Serving agent traffic</a> — the scheduling shape that makes agents awkward to serve.</li>
+    <li><a href="/operations/agentops/long-lived-sessions-and-deploys">Long-lived sessions and deploys</a> — the case a shared store is actually for.</li>
+    <li><a href="/operations/economics-roi/fewer-tokens-vs-cheaper-tokens">Fewer tokens vs cheaper tokens</a> — the upstream version of this trade.</li>
+  </ul>
+  <h3>Project sources:</h3>
+  <ul>
+    <li><a href="https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/offloading-support-matrix">Dynamo offloading support matrix</a> — the per-engine, per-tier table, and the statement that the connectors are alternatives.</li>
+    <li><a href="https://docs.nvidia.com/dynamo/dev/cli/model-deployment/kv-cache-offloading">Dynamo KV cache offloading</a> — KVBM's tiers and configuration.</li>
+    <li><a href="https://arxiv.org/abs/2510.09665">LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference</a> — the project's own tech report and the source of the throughput and bandwidth figures.</li>
+    <li><a href="https://github.com/kvcache-ai/Mooncake">kvcache-ai/Mooncake</a> — the Transfer Engine and Mooncake Store, with the integration history.</li>
+    <li><a href="https://pytorch.org/blog/mooncake-joins-pytorch-ecosystem/">Mooncake joins the PyTorch ecosystem</a> — governance context.</li>
+    <li><a href="https://docs.vllm.ai/">vLLM documentation</a> — the built-in CPU/NVMe offloading baseline.</li>
+  </ul>
+</section>
