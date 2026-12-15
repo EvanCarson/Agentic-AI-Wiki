@@ -4,8 +4,8 @@ const post: BlogPost = {
   date: '2026-09-23',
   slug: 'github-merge-queue-vs-trunk-vs-mergify-vs-aviator',
   title: L(
-    'GitHub Merge Queue vs Trunk vs Mergify vs Aviator',
-    'GitHub Merge Queue、Trunk、Mergify 与 Aviator 对比',
+    'GitHub Merge Queue vs Trunk vs Mergify vs Aviator vs Merget',
+    'GitHub Merge Queue、Trunk、Mergify、Aviator 与 Merget 对比',
   ),
   searchTitle: {
     en: 'Merge queues under agent load',
