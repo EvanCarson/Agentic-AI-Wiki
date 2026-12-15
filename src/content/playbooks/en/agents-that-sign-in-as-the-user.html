@@ -1,0 +1,105 @@
+<section class="phase">
+  <div class="phase-num">U35</div>
+  <div class="week">Playbook · Coding &amp; Computer-Use Agents</div>
+  <h2>Agents that sign in as the user.</h2>
+  <p class="goal">The login step is where every isolation guarantee you built for a browser agent quietly dies: a password in the sandbox is a long-lived credential with the user's entire account reach, scoped to nothing and surviving the run that needed it. Put the session in the agent, never the password — mint it from a human-attended login, give it the narrowest cookie jar the site will tolerate, and read a second-factor prompt as the site telling you a human was supposed to be here.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>There are three ways in, and they hand the sandbox three different things.</h3>
+
+    <p>Every design that gets a browser agent past a login screen reduces to one of these. The differences are not stylistic; they decide what an attacker who reaches your sandbox walks away with.</p>
+
+    <ul>
+      <li><strong>The password itself</strong>, typed into the form by the agent. What the sandbox holds: a reusable credential with the account's full reach, valid until rotated, usable from anywhere, and typically also valid for the account-recovery flow and for every other site where the user reused it. It does not expire with the task.</li>
+      <li><strong>A live session</strong> — cookies, or a bearer token — minted by a login a human completed elsewhere and injected into the agent's browser profile. What the sandbox holds: something that expires, can be revoked server-side, and is bound to one site. It cannot be renewed without the human coming back.</li>
+      <li><strong>A credential broker</strong> the agent drives: a password manager, an OS keychain, or a platform feature that fills the form without revealing the secret. Google describes its Gemini agent as signing into third-party sites through Google Password Manager without exposing passwords, with the user's permission — the clearest consumer-scale example as of December 2026. What the sandbox holds: a channel to the broker. The secret is out of reach, but anything that can ask the broker to fill a form can ask it to fill any form it holds, so the authority is unchanged even though the secret is hidden.</li>
+    </ul>
+
+    <div class="callout warn">
+      <p>The third option is the one that gets mistaken for a fix. Hiding the secret narrows exfiltration, not authority — the agent's reach is still every site in the vault. If the broker will fill a login for your payroll provider on request, the question "what can a compromised run do" has the same answer as if it held the password. <a class="xref" href="/concepts/ambient-authority">Ambient authority</a> is the name for the gap between what a process holds and what it can do.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Mint the session outside the agent, and make the handoff one-way.</h3>
+
+    <p>The pattern that holds up is boring: a human (or a human-attended automation) completes the login in a browser you control, you export the resulting session state, and the agent receives only that. The agent never sees a password, never sees the second factor, and cannot re-authenticate when the session dies — which is a feature, because the end of a session is a natural review point rather than an inconvenience to engineer around.</p>
+
+<pre class="standalone"><span class="c-cm"># Attended once, by a human, outside the agent's sandbox.</span>
+ctx = browser.<span class="c-fn">new_context</span>()
+<span class="c-fn">human_login</span>(ctx)                      <span class="c-cm"># password + second factor, never automated</span>
+ctx.<span class="c-fn">storage_state</span>(path=<span class="c-st">"state.json"</span>)   <span class="c-cm"># cookies + origin storage, no password</span>
+
+<span class="c-cm"># Unattended, inside the sandbox. Read-only mount, short TTL.</span>
+ctx = browser.<span class="c-fn">new_context</span>(storage_state=<span class="c-st">"state.json"</span>)
+<span class="c-kw">if</span> <span class="c-kw">not</span> <span class="c-fn">is_authenticated</span>(ctx):
+    <span class="c-kw">raise</span> <span class="c-err">SessionExpired</span>          <span class="c-cm"># stop. do NOT fall back to a login.</span></pre>
+
+    <p>The last two lines are the whole discipline. A codebase that falls back to "log in again if the session is dead" has, by that single branch, promoted itself from holding a session to holding a credential — and it will take that branch at 3am when nobody is watching. Make expiry terminal for the run and surface it as work for a human, in the same way <a class="xref" href="/operations/safety-and-security/step-up-authentication-mid-run">step-up authentication mid-run</a> treats a re-authentication demand as a control point rather than an error to retry past.</p>
+
+    <p>Two details matter in practice. Store the session state the way you store any secret — encrypted at rest, delivered to the sandbox at start rather than baked into an image, and never written to a log or an artifact bundle; <a class="xref" href="/deep-dives/agent-security/credential-delivery-to-the-sandbox">credential delivery to the sandbox</a> covers the delivery path. And give it a TTL of your own that is shorter than the site's, so a stale state file stops being useful before anybody notices it was copied.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Scope the session yourself, because the site will not do it for you.</h3>
+
+    <p>An OAuth token can say <code class="inline">read:calendar</code>. A session cookie says "this is Dana", and every page Dana can reach is in scope, including the ones that change the password, add a payment method, or export the account. There is no scope parameter on a login form, so whatever narrowing exists has to be built by you, in the agent's environment, and it is coarse by nature:</p>
+
+    <ul>
+      <li><strong>One profile per site.</strong> A separate browser context and cookie jar per origin, so a prompt-injected page on one site cannot drive an authenticated request to another. This is the single highest-value control and it costs almost nothing.</li>
+      <li><strong>An egress allowlist, not just a sandbox.</strong> The sandbox stops code escaping; it does not stop an authenticated browser fetching an attacker's URL with your session attached. Restrict outbound hosts to the ones the task needs — see <a class="xref" href="/operations/safety-and-security/egress-control-for-agents">egress control for agents</a>.</li>
+      <li><strong>A URL deny-list for the dangerous corners.</strong> Account settings, password change, payment methods, data export, delete-account. Blocking navigation to those paths is crude and it works, because the agent has no legitimate reason to be there and an injected instruction has every reason.</li>
+      <li><strong>A sub-account where one exists.</strong> If the service supports delegated or limited-permission users, the agent gets one of those and not the owner's login. This is the only option in the list that actually attenuates authority rather than fencing it — the distinction in <a class="xref" href="/concepts/capability-tokens-and-attenuation">capability tokens and attenuation</a>.</li>
+    </ul>
+
+    <p>Note what the first three have in common: they are all defences against the page the agent is reading, not against the agent. An authenticated browser agent is a textbook <a class="xref" href="/concepts/confused-deputy">confused deputy</a> — it holds authority the content it reads does not, and the content gets to issue instructions. Every control above exists because that structure cannot be prompted away.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>A second-factor prompt is a design signal, not an obstacle.</h3>
+
+    <p>When a login flow demands a code, a push approval or a passkey gesture, the site is stating a requirement: it expects a human present at this moment. That is worth taking literally. A passkey is specifically engineered to make this non-negotiable — the WebAuthn credential is bound to an authenticator and the ceremony requires user verification on that device, which is exactly the property an unattended agent cannot satisfy and should not try to.</p>
+
+    <p>So the honest taxonomy of what to do when you hit one:</p>
+
+    <ul>
+      <li><strong>Attended run:</strong> hand the prompt to the human and wait. This is the right answer and the one most products should ship.</li>
+      <li><strong>Unattended run:</strong> fail the run and queue it for a human. Do not pipe the user's OTP mailbox into the agent to let it read its own codes — that construction hands the agent both factors, which is the same as having neither, and it generalises to every account whose recovery flow uses that mailbox.</li>
+      <li><strong>Recurring unattended work:</strong> stop and go find an API. A flow that needs a second factor every few hours is a flow the site intends a human to perform, and automating around it is a durable disagreement with the service rather than an engineering problem. <a class="xref" href="/operations/governance-compliance/platform-terms-for-agent-access">Platform terms for agent access</a> is where that disagreement is usually already written down.</li>
+    </ul>
+
+    <div class="callout">
+      <p>The uncomfortable corollary: the two standards that would make this clean — passkeys for authentication, OAuth scopes for authorisation — are both unavailable to a screen-driving agent by construction. Passkeys require a human gesture on a bound device; OAuth requires the service to have an API in the first place. Screen-driving exists precisely where neither does, so "do it properly" is often unavailable and the right call is to narrow the blast radius instead of pretending the gap is closed.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Price the blast radius against the account, not against the task.</h3>
+
+    <p>Teams size the risk of a browser agent against what the task does — "it just books a meeting room" — when the correct denominator is what the credential reaches. An agent signed in as the user can, in principle, do everything the user can do on that site, and the interesting question is what the worst reachable action is rather than what the intended one is.</p>
+
+    <p>Run the inventory once, per site, before the first unattended run. For each site the agent signs into: can this login change the password or recovery email? Move money, or add a payment instrument? Export or delete data? Grant access to someone else? Read a mailbox that is the recovery channel for other accounts? A yes to the last one is the case that turns a single site compromise into an account-takeover chain, and it is common — the mailbox is usually also the password-reset channel for everything else.</p>
+
+    <p>The output is a two-column list: sites where a compromised run is an inconvenience, and sites where it is an incident. The second list gets a sub-account, an attended-only policy, or no agent at all. <a class="xref" href="/concepts/blast-radius">Blast radius</a> and <a class="xref" href="/concepts/credential-lifetime">credential lifetime</a> are the two framings that make this argument to a sceptical reviewer, and <a class="xref" href="/operations/safety-and-security/when-the-credential-broker-is-compromised">when the credential broker is compromised</a> works through what happens if the vault itself goes.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Log the authentication, and give the user a revoke that actually revokes.</h3>
+
+    <p>Authentication events are the ones you will need and the ones most agent stacks omit, because they happen in the browser rather than in the tool layer where tracing lives. Record, per run: which origins the session was presented to, when the session state was loaded and from where, whether a re-authentication was demanded and how the run responded, and every navigation that hit the deny-list. Content does not belong in this log; origins, timestamps and outcomes do.</p>
+
+    <p>Then make revocation real, and test it. The user-facing promise is "stop the agent from acting as me", and it has three parts that teams routinely implement one of: delete the stored session state, call the site's own sign-out-everywhere endpoint so the server-side session dies too, and stop any queued runs that would otherwise re-load a cached copy. A revoke that only does the first leaves a live cookie in a running container. <a class="xref" href="/operations/governance-compliance/delegated-access-and-consent-records">Delegated access and consent records</a> covers the record-keeping side; the engineering side is a single tested path you can run in under a minute.</p>
+
+    <p>Finally, read the problem from the other end at least once. <a class="xref" href="/operations/safety-and-security/third-party-agents-logging-in-as-your-users">Third-party agents logging in as your users</a> is written for the service receiving these sign-ins, and it is the clearest statement of what your agent looks like from the far side — including which of your behaviours get you blocked.</p>
+
+    <div class="callout tip">
+      <p><strong>The short version.</strong> Never put a password in the sandbox; put a session there, minted by an attended login, delivered at start and expiring on your clock rather than the site's. Make session expiry terminal — delete the re-login fallback, because that one branch is what converts a session-holder into a credential-holder. One browser profile and one cookie jar per origin, an egress allowlist, and a navigation deny-list over account settings, payments, export and delete. Treat a second-factor prompt as the site saying a human belongs here: hand it over on attended runs, fail and queue on unattended ones, and never give the agent the mailbox its own codes arrive in. Before the first unattended run, write the two-column list of sites where a compromise is an inconvenience and sites where it is an incident, and give the second list sub-accounts or nothing. Then test revoke end to end, including the server-side sign-out.</p>
+    </div>
+  </div>
+</section>
