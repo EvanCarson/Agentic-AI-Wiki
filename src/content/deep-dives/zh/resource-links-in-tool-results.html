@@ -1,0 +1,113 @@
+<section class="phase">
+  <div class="phase-num">C18</div>
+  <div class="week">深入解析 · MCP</div>
+  <h2>返回一个链接，而不是那堆字节。</h2>
+  <p class="goal">一个把字节直接返回的工具，早在有人判断这些字节值不值得读之前，就已经把你的上下文窗口花掉了——而 MCP 的 schema 只给了你一处可以把这个决定交还给宿主的地方：一个带着 <code class="inline">size</code>（字节数）的 <code class="inline">resource_link</code> 内容块。MCP 里其他所有省上下文的招数，都是服务端在猜客户端花得起多少。只有这一招，是把账单递给客户端，让它自己选。而代价写在 2026-07-28 schema 的两句话里：客户端可以拒绝跟进这个链接，而且它从来都不需要把这个链接列出来过——所以「返回链接的工具」是一个带降级路径的协议设计，不是一个可以随手打开的开关。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>工具结果是「谁来决定」唯一会翻转的地方。</h3>
+
+    <p>关于 MCP 三种原语的那套标准讲法——<a class="xref" href="/zh/deep-dives/mcp/mcp-building-servers-in-practice">tool 是模型选、resource 是宿主选、prompt 是用户选</a>——是个好记法，也是个不完整的记法。它描述的是「谁发起一次读取」，却完全没有说「谁来决定这次读取的结果是否进入模型的上下文」，而第二个决定才是 token 账单真正住的地方。</p>
+
+    <p>在一次普通的工具调用里，这两个决定是焊死在一起的。模型请求 <code class="inline">get_incident_report</code>，服务端返回四万 token 的文本内容，于是这些 token 就在对话里了——不是因为有谁判断它们有用，而是因为按照构造，工具结果本身就是一条消息。宿主可以事后截断，那就是<a class="xref" href="/zh/deep-dives/tool-capability-design/shaping-tool-results">结果塑形问题</a>，但它是在被逼到墙角的情况下，对自己已经拿在手上的字节做决定。</p>
+
+    <p>schema 里的 <code class="inline">ContentBlock</code> 联合类型是 <code class="inline">TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedResource</code>。有意思的是第四个。<code class="inline">ResourceLink</code> 继承自 <code class="inline">Resource</code>，只多加了一个 <code class="inline">type: "resource_link"</code>；它是一个 URI、一个名字、可选的描述与 MIME 类型、可选的注解，以及一个以字节计的 <code class="inline">size</code>。服务端回答了这次调用，却没有交付那个东西。字节到底来不来，现在是宿主另外发起的、独立的一次请求——<code class="inline">resources/read</code>——而且宿主是知道代价之后才发的。</p>
+
+    <div class="callout">
+      <p>这正是为什么 <code class="inline">size</code> 是那根承重梁，而不是一个锦上添花的字段。schema 把它描述为「原始资源内容的大小，以字节计（即在 base64 编码与任何分词之前），如果已知的话」，并且直说它的存在就是为了让宿主「显示文件大小并估算上下文窗口占用」。一个没有 <code class="inline">size</code> 的链接，是在要求宿主闭着眼做预算决定，而实践中那意味着它要么全取、要么全不取。漏掉这个字段，就是服务端在无意间把一次「可选取用」变成了一次抛硬币。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>schema 里的两句话，把这件事变成了一个设计问题。</h3>
+
+    <p>如果链接只是一种更便宜的工具结果，那每个服务端都会返回它，这一页也就只需要一段话。2026-07-28 schema 里的两条说明挡住了这条捷径，而且两条都很容易被一眼扫过去。</p>
+
+    <p>第一条就挂在 <code class="inline">ResourceLink</code> 自己身上：<em>「工具返回的 resource link 不保证会出现在 <code class="inline">resources/list</code> 请求的结果里。」</em>所以链接不是目录条目。一个从 <code class="inline">resources/list</code> 构建出「你这台服务器是什么样」的宿主——那是最自然的实现，也是静态清单鼓励的实现——完全可能收到一个它毫无记录的 URI。服务端必须能为一个自己从未广告过的 URI 提供 <code class="inline">resources/read</code>，而宿主必须愿意去问。这两件事都不是自动成立的。</p>
+
+    <p>第二条挂在 <code class="inline">EmbeddedResource</code> 上，也就是那个把字节内联携带的兄弟块：<em>「嵌入式资源如何渲染才最有利于 LLM 和／或用户，由客户端自行决定。」</em>把这两条放在一起读，诚实的总结是：MCP 给了你一种说法去讲「数据在哪里、有多大」，却没有给你任何办法去强迫谁去读它。你是在协商，不是在下令。</p>
+
+    <p>这个设计是对的——上下文窗口归宿主所有，那么放什么进去也该归它管——但它有一个后果，多数服务端作者是在生产环境里、而不是在设计阶段发现的：<strong>一个只返回链接的工具，存在这样一种失败模式：模型收到了一个 URI、一个名字和一个字节数，别的什么都没有。</strong>如果模型拿到的就只有这些，它只会做它唯一能做的事——换一组参数再调一次你的工具。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>那个信封：一个链接、一份摘要、一条受众注解。</h3>
+
+    <p>能同时扛住这两条说明的形状，返回的是三样东西，而不是一样。一个指向完整产物的 <code class="inline">resource_link</code>。一个小小的 <code class="inline">text</code> 块，足够让模型在没有这份产物的情况下决定下一步动作。以及一组 <code class="inline">annotations</code>，告诉宿主每一块分别是给谁看的。</p>
+
+<pre class="standalone"><span class="c-cm">// tools/call result — the three-part envelope.</span>
+{
+  <span class="c-st">"content"</span>: [
+    {
+      <span class="c-st">"type"</span>: <span class="c-st">"text"</span>,
+      <span class="c-cm">// The digest. Enough to decide, not enough to answer.</span>
+      <span class="c-st">"text"</span>: <span class="c-st">"incident INC-4471: sev2, 2026-12-09 14:06Z, 38 min, payments-api, root cause: expired mTLS cert. Full timeline: 61 entries."</span>,
+      <span class="c-st">"annotations"</span>: { <span class="c-st">"audience"</span>: [<span class="c-st">"assistant"</span>], <span class="c-st">"priority"</span>: 1 }
+    },
+    {
+      <span class="c-st">"type"</span>: <span class="c-st">"resource_link"</span>,
+      <span class="c-st">"uri"</span>: <span class="c-st">"incident://INC-4471/timeline"</span>,
+      <span class="c-st">"name"</span>: <span class="c-st">"INC-4471 full timeline"</span>,
+      <span class="c-st">"mimeType"</span>: <span class="c-st">"application/json"</span>,
+      <span class="c-cm">// The field that makes this a budget decision instead of a guess.</span>
+      <span class="c-st">"size"</span>: 184320,
+      <span class="c-st">"annotations"</span>: {
+        <span class="c-st">"audience"</span>: [<span class="c-st">"assistant"</span>],
+        <span class="c-st">"priority"</span>: 0.4,
+        <span class="c-st">"lastModified"</span>: <span class="c-st">"2026-12-09T14:44:00Z"</span>
+      }
+    }
+  ]
+}</pre>
+
+    <p>这里有三个字段在干具体的活。<code class="inline">audience</code> 是一个角色数组——<code class="inline">"user"</code>、<code class="inline">"assistant"</code>，或者两者都有——它是你说「这个渲染给人看，不要拿去分词」的方式，用于那些模型并不需要读的附件。<code class="inline">priority</code> 是 0 到 1 之间的数，按 schema 自己的措辞，1 表示这份数据「实际上是必需的」，0 表示「完全可选」；当宿主只有预算收下你五块里的两块时，这是它唯一能拿来排序的信号。<code class="inline">lastModified</code> 是一个 ISO 8601 字符串，它让宿主能跳过一次自己已经取过的拉取。</p>
+
+    <p>摘要块是人们最常漏掉的那一块，也正是让整个模式成立的那一块。它的检验标准是行为上的：<em>模型能不能只凭这份摘要就选出下一次工具调用？</em>如果答案是否，那你造出来的不是一个返回链接的工具，而是一个会失败并重试的工具。它该多长，和<a class="xref" href="/zh/deep-dives/memory-and-context/context-budgeting">上下文预算</a>是同一道算术——一份膨胀到两千 token 的摘要，已经把链接省下来的东西还回去了大半。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>字节从哪里回来：用模板，而不是一张越长越长的清单。</h3>
+
+    <p>链接只有在它指的 URI 能解析时才有用，而「宿主如何知道你的 URI 空间」这个问题，正是资源设计变成结构性问题的地方。<code class="inline">resources/list</code> 是分页的——在 schema 里它继承自 <code class="inline">PaginatedRequest</code>——这就说明了它是干什么用的：枚举一份有界的目录。它不是用来为每一起事故、每一行记录、每一次构建各发布一个 URI 的。</p>
+
+    <p>对于生成式 URI，机制是 <code class="inline">resources/templates/list</code>，它返回的 <code class="inline">ResourceTemplate</code> 条目里，<code class="inline">uriTemplate</code> 是一个 RFC 6570 模板。把 <code class="inline">incident://{id}/timeline</code> 发布一次，你的工具此后铸出的每一个链接都能对照它得到解释，包括那些你从未列出过的。这就是对「不保证出现在 <code class="inline">resources/list</code> 里」这个问题的干净答案：模板是契约，清单是便利，链接是实例。</p>
+
+    <div class="callout warn">
+      <p>不要一上来就用订阅去保持宿主副本的新鲜，除非你已经确认过客户端说的是哪个修订版。<code class="inline">resources/subscribe</code> 这个 RPC 在 2026-07-28 已经不存在了，取而代之的是一条 <code class="inline">subscriptions/listen</code> 流，流上的每一种通知都是按需加入的——客户端传一个 <code class="inline">SubscriptionFilter</code>，其中 <code class="inline">resourceSubscriptions</code> 是一个 URI 数组，而服务端<strong>绝不可</strong>发送客户端没有请求过的通知类型。<code class="inline">ServerCapabilities.resources</code> 上那个 <code class="inline">subscribe</code> 布尔值仍然在，于是一台服务器可以广告一个「旧传输方式已经消失」的能力。<a class="xref" href="/zh/deep-dives/mcp/mcp-revision-2026-07-28">2026-07-28 修订版</a>那一篇有完整的迁移账；对资源设计而言，要点是：新鲜度首先是一条 <code class="inline">lastModified</code> 注解加一个缓存 TTL，远在它成为一条流之前。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>为「不会跟进链接的那个客户端」做设计。</h3>
+
+    <p>因为决定权在宿主，你的服务端会遇到三类客户端，而这个模式必须在三类之下都正确，而不是在某一类之下最优。</p>
+
+    <ul>
+      <li><strong>会急切解析链接的客户端。</strong>它们读取工具结果里的每一个 <code class="inline">resource_link</code> 并把内容内联进来。你在 token 上什么也没省下，还多付了一次往返——但你也没损失什么，而且 <code class="inline">size</code> 加 <code class="inline">priority</code> 恰好给了这样的客户端在成熟之后停止这么做所需要的信息。</li>
+      <li><strong>只把链接呈给人、从不呈给模型的客户端。</strong>这是正确行为，也正是 <code class="inline">audience: ["user"]</code> 所请求的。因此，任何「模型确实需要其内容」的链接都不能被标成仅限用户；而任何「绝不允许模型错过」的东西，属于摘要，不属于链接背后。</li>
+      <li><strong>把不认识的内容块直接丢掉的客户端。</strong>这一类才是真会疼的。模型只看到你的摘要，别的什么都没有，也没有任何迹象表明曾经存在过一份产物。所以摘要必须在散文里把链接点名——「完整时间线见 <code class="inline">incident://INC-4471/timeline</code>」——这样即使客户端丢掉了那个块，模型仍然有办法通过你另外暴露的工具去要它。</li>
+    </ul>
+
+    <p>由此落下来的实用规则是：<strong>在链接之外，另外暴露一个 <code class="inline">read_resource</code> 形状的工具。</strong>一个唯一参数是「来自你模板空间的 URI」的工具，在资源支持完整的客户端里是冗余的，而在没有资源支持的客户端里是唯一的通路。它的成本是你工具清单上多一条——把它和「你的服务端悄无声息地不工作」的成本放在一起权衡，后者正是<a class="xref" href="/zh/deep-dives/mcp/mcp-building-servers-in-practice">死能力那个失败模式</a>从另一面看过去的样子。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>它修好了什么，以及它没有修好的两件事。</h3>
+
+    <p>它修好的，是这样一类工具：结果又大、又有结构、而且只是有条件地有用——搜索命中、文件内容、事故时间线、查询结果、构建日志。对这些而言，「链接加摘要」这个信封把花钱的决定挪到了唯一知道预算的那一方手上，而且是拿字节数、不是拿猜测去挪的。</p>
+
+    <p>它没有修好无界结果。四百兆的日志仍然是四百兆的日志，一个跟进了链接的宿主，只不过是在一次请求之后遭遇同样的上下文爆炸；链接挪动的是决定，不是载荷的上界。设上界要靠游标和 token 预算，那是<a class="xref" href="/zh/deep-dives/mcp/mcp-large-results-and-pagination">大结果与分页</a>那一篇，而这两个模式是可以叠加的——一个指向分页资源的链接，胜过单独使用其中任何一个。</p>
+
+    <p>它也没有把信任这件事挪动半寸。通过 <code class="inline">resources/read</code> 取回来的内容，和内联返回的内容是同样可被攻击者触达的文本，经由第二次请求抵达并不会把它洗白——如果说有什么区别，一个把取回的资源内联进去、却没有重跑自己输入检查的宿主，恰恰造出了一条绕过通道。那份载荷仍然是<a class="xref" href="/zh/deep-dives/mcp/mcp-tool-poisoning">进入特权位置的不可信内容</a>，而<a class="xref" href="/zh/operations/agentops/mcp-context-overload">上下文过载</a>依然是一个可用性问题，链接只是把它推迟，而不是移除。</p>
+
+    <div class="callout tip">
+      <p><strong>照这个做：</strong>对任何结果可能超过几百 token 的工具，返回一个三件套信封——一个模型可据以行动的摘要块、一个 <code class="inline">size</code> 已填好的 <code class="inline">resource_link</code>，以及两者都带上 <code class="inline">audience</code> 与 <code class="inline">priority</code> 的 <code class="inline">annotations</code>。通过 <code class="inline">resources/templates/list</code> 发布一个 <code class="inline">uriTemplate</code>，让你从未枚举过的链接也能得到解释，并把 <code class="inline">resources/list</code> 留给它本来要做的那份有界目录。在摘要的散文里把 URI 点名，好让一个会丢弃未知块的客户端仍然给模型留了一条回头路，并且把一个「接受 URI」的工具作为兜底通路发出去。然后去测那件真正会坏的事：拿一个关掉了资源支持的客户端跑你的服务端，确认模型仍然能完成任务。如果它完不成，那你的链接就不是一项优化——而是一份你忘了寄出的答案的唯一副本。</p>
+    </div>
+  </div>
+</section>
