@@ -1,0 +1,113 @@
+<section class="phase">
+  <div class="phase-num">C18</div>
+  <div class="week">Deep Dive · MCP</div>
+  <h2>Return a link, not the payload.</h2>
+  <p class="goal">A tool that returns its bytes has already spent your context window before anyone decided the bytes were worth reading — and the MCP schema gives you exactly one place to move that decision to the host: a <code class="inline">resource_link</code> content block carrying a <code class="inline">size</code> in bytes. Every other context-saving move in MCP is the server guessing what the client can afford. This one hands the client the receipt and lets it choose. The catch, written into the 2026-07-28 schema in two separate sentences, is that the client may decline to follow the link and need never have listed it — so a link-returning tool is a protocol design with a degradation path, not a flag you flip.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Tool results are the only place where "who decides" flips.</h3>
+
+    <p>The standard framing of MCP's three primitives — <a class="xref" href="/deep-dives/mcp/mcp-building-servers-in-practice">tool = model chooses, resource = host chooses, prompt = user chooses</a> — is a good mnemonic and an incomplete one. It describes who initiates a read. It says nothing about who decides whether the result of a read enters the model's context, and that second decision is where the token bill lives.</p>
+
+    <p>Under a plain tool call the two decisions are fused. The model asks for <code class="inline">get_incident_report</code>, the server returns 40,000 tokens of text content, and those tokens are in the conversation — not because anyone judged them useful, but because a tool result is, by construction, a message. The host can truncate after the fact, which is the <a class="xref" href="/deep-dives/tool-capability-design/shaping-tool-results">shaping problem</a>, but it is deciding under duress about bytes it already holds.</p>
+
+    <p>The schema's <code class="inline">ContentBlock</code> union is <code class="inline">TextContent | ImageContent | AudioContent | ResourceLink | EmbeddedResource</code>. The fourth member is the interesting one. A <code class="inline">ResourceLink</code> extends <code class="inline">Resource</code> and adds nothing but <code class="inline">type: "resource_link"</code>; it is a URI, a name, an optional description and MIME type, optional annotations, and a <code class="inline">size</code> in bytes. The server has answered the call without delivering the thing. Whether the bytes arrive is now a second, separate request the host makes — <code class="inline">resources/read</code> — and the host makes it knowing what it will cost.</p>
+
+    <div class="callout">
+      <p>This is why <code class="inline">size</code> is the load-bearing field rather than a nicety. The schema describes it as "the size of the raw resource content, in bytes (i.e., before base64 encoding or any tokenization), if known," and says outright that it exists so hosts can "display file sizes and estimate context window usage." A link without <code class="inline">size</code> asks the host to make a budget decision blind, which in practice means it either fetches everything or nothing. Omitting the field is how servers accidentally turn an opt-in into a coin flip.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Two sentences in the schema turn this into a design problem.</h3>
+
+    <p>If links were simply a cheaper tool result, every server would return them and this page would be a paragraph. Two notes in the 2026-07-28 schema prevent that, and both are easy to read past.</p>
+
+    <p>The first sits on <code class="inline">ResourceLink</code> itself: <em>"resource links returned by tools are not guaranteed to appear in the results of <code class="inline">resources/list</code> requests."</em> So a link is not a catalog entry. A host that builds its idea of your server from <code class="inline">resources/list</code> — the natural implementation, and the one a static manifest encourages — can be handed a URI it has no record of. The server must be able to serve a <code class="inline">resources/read</code> for a URI it never advertised, and the host must be willing to ask for one. Neither is automatic.</p>
+
+    <p>The second sits on <code class="inline">EmbeddedResource</code>, the sibling block that carries the bytes inline: <em>"It is up to the client how best to render embedded resources for the benefit of the LLM and/or the user."</em> Read those two together and the honest summary is that MCP gives you a way to say "here is where the data is and how big it is" and no way to compel anyone to read it. You are negotiating, not instructing.</p>
+
+    <p>That is the right design — the host owns the context window and should own what goes in it — but it has a consequence most server authors discover in production rather than at design time: <strong>a tool that returns only a link has a failure mode where the model receives a URI, a name and a byte count, and nothing else.</strong> If that is all the model gets, it will do the only thing available to it, which is call your tool again with different arguments.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The envelope: a link, a digest, and an audience annotation.</h3>
+
+    <p>The shape that survives both caveats returns three things, not one. A <code class="inline">resource_link</code> for the full artifact. A small <code class="inline">text</code> block that is sufficient for the model to decide its next action without the artifact. And <code class="inline">annotations</code> that tell the host who each block is for.</p>
+
+<pre class="standalone"><span class="c-cm">// tools/call result — the three-part envelope.</span>
+{
+  <span class="c-st">"content"</span>: [
+    {
+      <span class="c-st">"type"</span>: <span class="c-st">"text"</span>,
+      <span class="c-cm">// The digest. Enough to decide, not enough to answer.</span>
+      <span class="c-st">"text"</span>: <span class="c-st">"incident INC-4471: sev2, 2026-12-09 14:06Z, 38 min, payments-api, root cause: expired mTLS cert. Full timeline: 61 entries."</span>,
+      <span class="c-st">"annotations"</span>: { <span class="c-st">"audience"</span>: [<span class="c-st">"assistant"</span>], <span class="c-st">"priority"</span>: 1 }
+    },
+    {
+      <span class="c-st">"type"</span>: <span class="c-st">"resource_link"</span>,
+      <span class="c-st">"uri"</span>: <span class="c-st">"incident://INC-4471/timeline"</span>,
+      <span class="c-st">"name"</span>: <span class="c-st">"INC-4471 full timeline"</span>,
+      <span class="c-st">"mimeType"</span>: <span class="c-st">"application/json"</span>,
+      <span class="c-cm">// The field that makes this a budget decision instead of a guess.</span>
+      <span class="c-st">"size"</span>: 184320,
+      <span class="c-st">"annotations"</span>: {
+        <span class="c-st">"audience"</span>: [<span class="c-st">"assistant"</span>],
+        <span class="c-st">"priority"</span>: 0.4,
+        <span class="c-st">"lastModified"</span>: <span class="c-st">"2026-12-09T14:44:00Z"</span>
+      }
+    }
+  ]
+}</pre>
+
+    <p>Three fields are doing specific work here. <code class="inline">audience</code> is an array of roles — <code class="inline">"user"</code>, <code class="inline">"assistant"</code>, or both — and it is how you say "render this to the human, do not tokenize it" for an attachment the model does not need to read. <code class="inline">priority</code> is a number from 0 to 1 where, in the schema's own words, 1 means the data is "effectively required" and 0 means "entirely optional"; it is the one signal a host can sort on when it has budget for two of your five blocks. <code class="inline">lastModified</code> is an ISO 8601 string, and it is what lets a host skip a fetch it already has.</p>
+
+    <p>The digest block is the part people leave out, and it is the part that makes the pattern work. Its test is behavioural: <em>can the model choose its next tool call from the digest alone?</em> If the answer is no, you have not built a link-returning tool, you have built a tool that fails and retries. Sizing it is the same arithmetic as <a class="xref" href="/deep-dives/memory-and-context/context-budgeting">context budgeting</a> — a digest that runs to 2,000 tokens has given back most of what the link saved.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Where the bytes come back: templates, not a growing list.</h3>
+
+    <p>A link is only useful if the URI it names resolves, and the question of how a host learns your URI space is where resource design gets structural. <code class="inline">resources/list</code> is paginated — it extends <code class="inline">PaginatedRequest</code> in the schema — which tells you what it is for: enumerating a bounded catalog. It is not a way to publish one URI per incident, per row, or per build.</p>
+
+    <p>For generated URIs the mechanism is <code class="inline">resources/templates/list</code>, which returns <code class="inline">ResourceTemplate</code> entries whose <code class="inline">uriTemplate</code> is an RFC 6570 template. Publish <code class="inline">incident://{id}/timeline</code> once and every link your tools mint is explicable against it, including the ones you never listed. That is the clean answer to the "not guaranteed to appear in <code class="inline">resources/list</code>" problem: the template is the contract, the list is a convenience, and the link is an instance.</p>
+
+    <div class="callout warn">
+      <p>Do not reach for subscriptions to keep a host's copy fresh unless you have checked what revision your clients speak. The <code class="inline">resources/subscribe</code> RPC is gone as of 2026-07-28, replaced by a <code class="inline">subscriptions/listen</code> stream on which every notification type is opt-in — the client passes a <code class="inline">SubscriptionFilter</code> with <code class="inline">resourceSubscriptions</code> as an array of URIs, and the server <strong>MUST NOT</strong> send notification types the client did not request. The <code class="inline">subscribe</code> boolean on <code class="inline">ServerCapabilities.resources</code> still exists, so a server can advertise a capability whose old transport no longer exists. <a class="xref" href="/deep-dives/mcp/mcp-revision-2026-07-28">The 2026-07-28 revision</a> has the full migration; the point for resource design is that freshness is a <code class="inline">lastModified</code> annotation plus a cache TTL long before it is a stream.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Designing for the client that will not follow the link.</h3>
+
+    <p>Because the host decides, your server will meet three populations of client, and the pattern has to be correct under all three rather than optimal under one.</p>
+
+    <ul>
+      <li><strong>Clients that resolve links eagerly.</strong> They read every <code class="inline">resource_link</code> in a tool result and inline the contents. You have saved nothing on tokens and paid an extra round trip — but you have lost nothing either, and <code class="inline">size</code> plus <code class="inline">priority</code> gives such a client the information to stop doing that as it matures.</li>
+      <li><strong>Clients that surface links to the human and never to the model.</strong> Correct behaviour, and exactly what <code class="inline">audience: ["user"]</code> asks for. Any link whose contents the model genuinely needs must therefore not be marked user-only, and anything the model must not be allowed to miss belongs in the digest, not behind the link.</li>
+      <li><strong>Clients that drop unknown content blocks on the floor.</strong> The one that hurts. The model sees your digest and nothing else, with no indication that an artifact existed. This is why the digest must name the link in prose — "full timeline available at <code class="inline">incident://INC-4471/timeline</code>" — so that even a client which discards the block leaves the model able to ask for it through whatever tool you also expose.</li>
+    </ul>
+
+    <p>The practical rule that falls out: <strong>expose a <code class="inline">read_resource</code>-shaped tool alongside your links.</strong> A tool whose single argument is a URI from your template space is redundant in a client with full resource support and is the only path in a client without it. It costs one entry in your tool list — weigh it against the cost of your server silently not working, which is the <a class="xref" href="/deep-dives/mcp/mcp-building-servers-in-practice">dead-capability failure</a> seen from the other side.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What this fixes, and the two problems it does not.</h3>
+
+    <p>What it fixes is the class of tool whose result is large, structured, and conditionally useful: search hits, file contents, incident timelines, query results, build logs. For those, the link-plus-digest envelope moves the spend decision to the only party that knows the budget, and it does so with a byte count rather than a guess.</p>
+
+    <p>It does not fix unbounded results. A 400 MB log is still a 400 MB log, and a host that follows the link gets the same context explosion one request later; links move the decision, they do not bound the payload. Bounding is cursors and token budgets, which is <a class="xref" href="/deep-dives/mcp/mcp-large-results-and-pagination">large results and pagination</a>, and the two patterns compose — a link to a paginated resource beats either alone.</p>
+
+    <p>It also does not change the trust picture by one inch. Content fetched through <code class="inline">resources/read</code> is the same attacker-reachable text as content returned inline, and arriving by a second request does not launder it — if anything, a host that inlines a fetched resource without re-running its input checks has built a bypass. The payload is still <a class="xref" href="/deep-dives/mcp/mcp-tool-poisoning">untrusted content entering a privileged position</a>, and <a class="xref" href="/operations/agentops/mcp-context-overload">context overload</a> remains an availability problem a link defers rather than removes.</p>
+
+    <div class="callout tip">
+      <p><strong>Do this:</strong> for any tool whose result can exceed a few hundred tokens, return a three-part envelope — a digest block the model can act on, a <code class="inline">resource_link</code> with a populated <code class="inline">size</code>, and <code class="inline">annotations</code> carrying <code class="inline">audience</code> and <code class="inline">priority</code> on both. Publish a <code class="inline">uriTemplate</code> through <code class="inline">resources/templates/list</code> so links you never enumerate are still explicable, and keep <code class="inline">resources/list</code> for the bounded catalog it was built for. Name the URI inside the digest prose so a client that discards unknown blocks leaves the model a way back, and ship a URI-taking tool as the fallback path. Then test the thing that actually breaks: run your server against a client with resources disabled and confirm the model still completes the task. If it cannot, your link is not an optimisation — it is the only copy of an answer you forgot to send.</p>
+    </div>
+  </div>
+</section>
