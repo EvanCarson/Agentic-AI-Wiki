@@ -1,0 +1,161 @@
+<p class="lede">A browsing agent holds a browser open for the whole of a task and uses it for a fraction of that time — the rest is the model deciding what to click. Cloud browsers bill for the wall-clock the session is open, so the line item you are reading is mostly a measurement of your inference latency, not of your browsing. Price the two settings that actually move it — the idle timeout and the maximum session length — because the hourly rates are close enough to be interchangeable and those two are not.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Three ways to put a Chromium in front of an agent, compared on what the meter does rather than what it costs per hour. Figures below are from each vendor's own documentation, read in December 2026; plan tiers move, so treat the tier names as approximate and the mechanisms as the durable part.</p>
+
+  <p>We compared this field once before on a different axis — <a href="/blogs/browserbase-vs-steel-vs-hyperbrowser-vs-anchor-browser">who holds the session</a>, the logged-in profile, and the exit IP whose reputation you inherit. That question is about control, and it is the one to answer first if you are signing in as anybody. This one is about the meter, and the two questions do not pick the same winner.</p>
+
+  <table>
+    <thead>
+      <tr><th>Option</th><th>Billing unit</th><th>Idle handling</th><th>Session length</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Browserbase</td>
+        <td>Browser hours plus proxy GB, with a one-minute floor per session</td>
+        <td>Keep-alive idle time counts until the session is released or times out</td>
+        <td>Maximum 6 hours; per-session timeout configurable from 60 to 21,600 seconds; free-tier sessions capped at 15 minutes</td>
+      </tr>
+      <tr>
+        <td>Steel</td>
+        <td>Per second, rounded up; billed time never exceeds the session timeout</td>
+        <td>Optional <code>inactivityTimeout</code> ends an idle session early</td>
+        <td>Default timeout 5 minutes, floor 15 seconds; plan caps documented at 15 minutes and 1 hour</td>
+      </tr>
+      <tr>
+        <td>Self-hosted Chromium</td>
+        <td>Whatever your container costs for as long as it runs</td>
+        <td>Yours to implement, which means by default there is none</td>
+        <td>Unbounded, including the runs you did not mean to leave open</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/browserbase-vs-steel-vs-self-hosted-chromium/data-session-limits.svg" alt="Matrix of three options — Browserbase, Steel, self-hosted Chromium — against billing unit, idle control and maximum session length, shading each cell by how decisive that option is on that axis." width="900" height="300" loading="lazy" />
+    <figcaption>No option wins all three axes, and the axes are not equally easy to change later.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>The meter is measuring your model, not your browsing</h2>
+  <p>Work out where the session time goes in an ordinary navigate-read-click agent. A page interaction — a click, a form fill, a DOM read — is fast. The model call that decides which interaction to make is not, and it is serial with the browsing: the agent cannot click until the model has said what to click, and the browser sits open and billable throughout.</p>
+
+<pre><code># one agent step, with the browser held open throughout
+browser work   : click / read DOM / wait for paint   ~1.5 s
+model call     : decide the next action              ~4.0 s
+                                                     -------
+session time   : 5.5 s per step, 1.5 s of it browsing
+
+40-step trajectory = 220 s of session, 60 s of browser work
+  -> 73% of what you are billed for is the model thinking
+  -> halving your page-interaction time saves 11% of the bill
+  -> halving model latency saves 36% of the bill
+</code></pre>
+
+  <figure>
+    <img src="/blogs/browserbase-vs-steel-vs-self-hosted-chromium/arch-where-the-meter-runs.svg" alt="A timeline of ten agent steps as alternating segments: a short accented segment of browser work followed by a long neutral segment of waiting on the model, with a bracket above showing the whole span is billed as open session time." width="900" height="400" loading="lazy" />
+    <figcaption>The accent segments are what you came for. The meter does not distinguish them from the rest.</figcaption>
+  </figure>
+
+  <p>Two consequences fall out, and both are counter-intuitive the first time you see them. First, the optimisation that cuts your cloud-browser bill is not a browsing optimisation at all — it is a smaller model on the navigation steps, prompt caching across the trajectory, or fewer steps. Second, two vendors at the same hourly rate can produce bills that differ by a lot, because the difference is made by what happens to a session that nobody is actively using.</p>
+
+  <p>That second point is where the comparison actually lives. An agent stalls constantly: a model call retries, a rate limit backs off, a tool downstream times out, a human approval gate opens and nobody answers until morning. Each of those is a browser sitting open with nothing happening to it, and <a href="/operations/economics-roi/the-cost-of-an-idle-agent">the cost of an idle agent</a> is the general version of the problem.</p>
+</section>
+
+<section>
+  <h2>The idle timeout is the control; the hourly rate is not</h2>
+  <p>Compare the documented mechanisms rather than the price lists, because this is where they genuinely differ.</p>
+
+  <p>Steel's session documentation states that billed time is never longer than the session timeout, that billing is per second rounded up, and that an optional <code>inactivityTimeout</code> ends idle sessions early. Read those three together and you get a useful property: the worst case is bounded by a number you set in advance, and the common case — an agent that stalls and never returns — is cut automatically. The default timeout is 5 minutes, with a floor of 15 seconds, and neither timeout can be changed on a live session, so the bound has to be chosen when you open the browser.</p>
+
+  <p>Browserbase documents the other shape. Sessions can run to 6 hours, the per-session timeout is configurable anywhere from 60 to 21,600 seconds, billing carries a one-minute floor per session, and keep-alive idle time counts until the session is released or times out. That is more permissive and it puts the discipline on you: the thing that stops the meter is your code calling release, or the timeout you set at creation finally expiring.</p>
+
+  <p>Neither is wrong, and the choice follows from how your agent fails rather than from how it succeeds:</p>
+  <ul>
+    <li><strong>If your agent crashes or hangs more often than you would like,</strong> an automatic inactivity cut-off is worth more than any rate. A crashed agent that leaves a 6-hour session open has spent more than a thousand successful short runs.</li>
+    <li><strong>If your agent legitimately waits</strong> — for a human approval, for an overnight batch, for a slow third party — an aggressive inactivity timeout kills a session you needed, and the long configurable timeout is the feature.</li>
+    <li><strong>If both are true,</strong> and they usually are, the answer is to stop holding the browser across the wait: checkpoint the task, release the session, and open a fresh one when the wait resolves. That is more work and it is the only version that is cheap on both axes.</li>
+  </ul>
+
+  <p>The one-minute billing floor matters more than it looks for a particular shape of workload. An agent that opens a browser, checks one thing and exits in nine seconds is billed as a minute, so a fan-out of two hundred short checks costs the same as two hundred minute-long ones. If that is your pattern, per-second billing is not a rounding detail — it is the whole comparison, and it pushes toward Steel or toward pooling many checks into one session.</p>
+</section>
+
+<section>
+  <h2>The session cap is a product constraint, not a line item</h2>
+  <p>The limit that is easiest to miss at evaluation time is the maximum session length, because it does not show up until a long trajectory dies in the middle. Steel's documentation puts plan caps at 15 minutes and 1 hour depending on tier; Browserbase's maximum is 6 hours. If the p99 of your agent's wall-clock is forty minutes, one of those numbers rules a vendor out on a given plan regardless of price, and a tier upgrade is the cheapest fix you will ever find for a problem that otherwise looks like flakiness.</p>
+
+  <p>So measure your trajectory duration distribution before you read any pricing page — the p50 tells you almost nothing here and the p99 tells you which vendors are eligible. Then note that the distribution has a long tail by construction, because the slow runs are the ones that hit retries, and retries are what <a href="/operations/agentops/poison-tasks-and-dead-letter-queues">poison tasks</a> are about.</p>
+
+  <p>Two more operational limits worth reading in the docs rather than discovering in production. Browserbase documents a session <em>creation</em> rate limit separate from concurrency — on the order of 5 to 150+ new sessions per minute by plan — and notes that a 429 can reflect either limit, which means a fan-out that is comfortably inside your concurrency allowance can still be throttled on the way in. And neither vendor's timeouts can be renegotiated mid-session, so a run that needs longer than you asked for cannot be rescued; it has to be designed not to need it.</p>
+</section>
+
+<section>
+  <h2>Self-hosting: the meter stops, the work starts</h2>
+  <p>Chromium under Playwright in your own container has no per-hour meter at all, and for a steady, predictable workload that is simply cheaper — a long-running pool of browsers on hardware you already pay for is hard to beat on price. Steel's browser is open source under Apache-2.0, so "self-hosted" can also mean self-hosting their server rather than building from scratch, which is a materially different starting point from a bare Playwright install.</p>
+
+  <p>What you take on in exchange is specific and non-obvious, and it is mostly not about running a browser:</p>
+  <ul>
+    <li><strong>The idle problem becomes yours, and it has no default.</strong> A cloud vendor's timeout is a safety net you did not write. In your own cluster, a hung agent holds a browser until something you built notices — and the first thing most teams build is the dashboard that tells them it has been happening for a month.</li>
+    <li><strong>Crash isolation per session.</strong> One page that exhausts memory should not take out a neighbour's run, which means one browser per session, which means container churn and cold starts — the subject of <a href="/operations/agentops/sandbox-pools-and-cold-starts">sandbox pools and cold starts</a>.</li>
+    <li><strong>Egress is yours to bound.</strong> A browser is a general-purpose fetcher pointed at untrusted content, inside your network. That is a different security posture from the same browser in a vendor's account, and it is the posture <a href="/operations/safety-and-security/egress-control-for-agents">egress control for agents</a> exists for.</li>
+    <li><strong>Residential proxies and anti-bot handling are a separate purchase.</strong> If the sites you target distinguish datacentre traffic, self-hosting moves that cost rather than removing it — and the question of whether you should be evading that distinction at all is <a href="/concepts/bot-verification-and-agent-access">bot verification and agent access</a>.</li>
+  </ul>
+
+  <p>The honest summary: self-hosting wins on steady volume and loses on variance, and agent workloads are mostly variance. Most teams should start on a metered browser, instrument the duration distribution, and self-host once the distribution turns out to be boring.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Browserbase</th><th>Steel</th><th>Self-hosted</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Many short checks, high fan-out</td><td>The one-minute floor dominates the bill</td><td>Per-second billing is the right shape</td><td>Fine if the pool is already warm</td></tr>
+      <tr><td>Long trajectories past 30 minutes</td><td>6-hour ceiling makes it eligible</td><td>Check the tier cap first</td><td>No ceiling, no safety net either</td></tr>
+      <tr><td>Agents that hang or crash often</td><td>Set a tight timeout at creation and release in a finally block</td><td>The inactivity cut-off does this for you</td><td>You are writing the reaper</td></tr>
+      <tr><td>Waits on human approval</td><td>Long configurable timeout fits, at a price</td><td>Release and reopen instead</td><td>Release and reopen instead</td></tr>
+      <tr><td>Steady, predictable, high volume</td><td>Becomes the expensive option</td><td>Becomes the expensive option</td><td>Clearly cheapest</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Why is my cloud-browser bill so much larger than my page count suggests?</h3>
+  <p>Because you are billed for session wall-clock, not for page loads, and a browsing agent spends most of its session waiting on model calls rather than on pages. In a typical step that is 1.5 seconds of browser work against 4 seconds of inference, so roughly three-quarters of the meter is your model. Cutting navigation-step latency or step count reduces the bill far more than making the browsing faster.</p>
+
+  <h3>Which setting should I change first?</h3>
+  <p>The idle timeout. A stalled agent holding a session open is the single largest avoidable cost in a browsing deployment, and it is the one that does not show up in a price comparison. Set the shortest timeout your longest legitimate wait permits, and release the session explicitly in a finally block rather than relying on the timeout as the normal path.</p>
+
+  <h3>Does per-second billing beat hourly billing?</h3>
+  <p>Only for short sessions. Steel documents per-second billing rounded up with billed time capped at the timeout; Browserbase documents browser hours with a one-minute floor per session. For a nine-second check the floor costs you roughly six times the work; for a forty-minute run the two converge and other factors decide.</p>
+
+  <h3>Can I raise a session's timeout once it is running?</h3>
+  <p>No, on either platform as documented — Steel states explicitly that timeouts cannot be changed on a live session, and Browserbase's per-session timeout is set at creation within its 60-to-21,600-second range. Design the trajectory to fit the bound, or checkpoint and reopen.</p>
+
+  <h3>Is self-hosting actually cheaper?</h3>
+  <p>For steady, predictable volume, yes, and by a wide margin. For bursty agent traffic it usually is not, once you count cold starts, one-browser-per-session isolation, the idle reaper you now have to write, and proxy costs that self-hosting relocates rather than removes. Measure your duration and concurrency distributions on a metered provider first; the decision is much easier with that data than without it.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/playbooks/coding-and-computer-use-agents/browser-agents">Browser agents</a> — building the agent that drives the browser.</li>
+    <li><a href="/operations/economics-roi/the-cost-of-an-idle-agent">The cost of an idle agent</a> — the general case of paying for a resource nothing is using.</li>
+    <li><a href="/operations/agentops/sandbox-pools-and-cold-starts">Sandbox pools and cold starts</a> — the warm-pool arithmetic self-hosting inherits.</li>
+    <li><a href="/deep-dives/architectures-and-patterns/browser-agent-failure-modes">Browser-agent failure modes</a> — why the runs that cost most are the ones that fail.</li>
+    <li><a href="/concepts/bot-verification-and-agent-access">Bot verification and agent access</a> — whether the site wants your agent there at all.</li>
+    <li><a href="/blogs/browserbase-vs-steel-vs-hyperbrowser-vs-anchor-browser">Browserbase vs Steel vs Hyperbrowser vs Anchor Browser</a> — the same field read on session custody rather than billing.</li>
+    <li><a href="/operations/safety-and-security/egress-control-for-agents">Egress control for agents</a> — a browser is an untrusted-content fetcher with your network behind it.</li>
+  </ul>
+  <h3>Vendor documentation:</h3>
+  <ul>
+    <li><a href="https://docs.browserbase.com/platform/browser/long-sessions/timeouts">Browserbase — session timeouts</a></li>
+    <li><a href="https://steel.dev/docs/sessions/timeouts">Steel — set timeouts</a></li>
+    <li><a href="https://steel.dev/docs/platform/pricing">Steel — pricing and plan limits</a></li>
+  </ul>
+</section>

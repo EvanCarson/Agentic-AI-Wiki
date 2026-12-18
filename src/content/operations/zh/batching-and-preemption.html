@@ -1,0 +1,86 @@
+<section class="phase">
+  <div class="phase-num">O41</div>
+  <div class="week">运维 · 智能体运维：部署与运营</div>
+  <h2>批处理与抢占：缓存耗尽时，调度器扔掉的是什么。</h2>
+  <p class="goal">在自建推理栈上，当 KV 缓存耗尽时，vLLM 的 V1 调度器既不会暂停请求，也不会把它换页到主机内存——它会释放这个请求的缓存、把它已计算的 token 数清零，然后送回等待队列重算一遍。对一次聊天轮次，这不过是几百个 token 的预填充白跑。对一个走到第十四步的智能体，这是整整四万 token 的前缀；而它究竟只花掉几毫秒还是要付一次完整的重新预填充，取决于一份前缀缓存——而引发这次抢占的那同一份内存压力，正忙着把它逐出。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>你继承来的三项行为，全都是对着另一种负载调好的</h3>
+    <p>每一个现代推理服务端都给你同样这三件机制，而且它们都是好东西。它们是对着聊天流量调优的，而智能体恰恰在每件机制最在意的那个维度上，把这种流量的形状整个翻了过来。</p>
+    <ul>
+      <li><strong>连续批处理（continuous batching）。</strong>请求在步边界上加入和离开运行中的批，而不必等整批跑完。这是让 GPU 保持忙碌的东西，对两种负载都毫无疑问是对的。</li>
+      <li><strong>分块预填充（chunked prefill）。</strong>一段长提示词的预填充被拆到若干步里，以免阻塞已经在跑的一切解码。vLLM 的 V1 调度器在力所能及之处默认开启它。</li>
+      <li><strong>每步的 token 预算。</strong><code class="inline">max_num_batched_tokens</code> 限定服务端在一步之内、跨所有请求总共处理多少 token。这就是那个旋钮，而下一步讲的是该往哪边拧。</li>
+    </ul>
+    <p>负载上的那点差异，就是本页的全部。一次聊天轮次是一段短提示词加一长串输出，由一个人以阅读速度读走。一次智能体轮次是一段长提示词加一小簇输出——一次工具调用、几百个 token——由一个并不在意节奏的解析器消费掉；然后下一轮抵达，带着上一轮做过的一切。同一个服务端，相反的比例。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>token 预算是一个「首 token 时延 vs 流畅度」的旋钮，而智能体坐在不时髦的那一侧</h3>
+    <p>这个权衡是机械性的。每步预算小，意味着每一步被放行的预填充 token 更少，于是运行中的解码被打断得更少、token 间时延保持平滑——代价是一段长提示词要花更多步才走完，而那就是首 token 时延。预算大则反过来：提示词清得快，而不巧与一段 32K 预填充共处一步的那次解码只能等着。vLLM 较早的调优文档给这个旋钮的默认值是 2048，并明确写道：取更小的值能获得更好的 token 间时延，因为打断解码的预填充更少。</p>
+    <p>几乎所有公开指南都在为流畅度优化，因为几乎所有公开指南讲的都是把文字送给一个人看。在照单继承之前，先确认它是否适用于你：</p>
+    <ul>
+      <li><strong>如果消费方是一个解析器，</strong>token 间时延几乎无关紧要。一次工具调用是一股一卡一顿地到达，还是平滑地到达，是同一个事件。你用这份预算买到的是「轮次时延」，而轮次时延由预填充主导。</li>
+      <li><strong>如果有人正看着 token 逐个蹦出来，</strong>那么常规建议成立，你应当把预算保持在不大的水平——但请注意，这通常只是那一次「最终答案」轮次，而不是它前面那十二次工具调用轮次。</li>
+      <li><strong>如果你用同一套部署同时服务两者，</strong>那你是在把两个总体平均进同一个旋钮里，这和<a class="xref" href="/zh/operations/agentops/serving-agent-traffic">服务智能体流量</a>在请求侧描述的是同一个错误。先把池子分开，再去调任何一边。</li>
+    </ul>
+    <div class="callout warn"><p>把公开发表的旋钮扫描结果当作方向性参考。有一份第三方模拟在 512 到 16,384 token 的预算区间上扫描，报告首 token 时延只改善了约 0.15 秒，而最差的解码间隙却增长到大约十九倍——那是单一模拟器在单一假定负载上的结果，对曲线的形状有用，对你的具体数字没用。拿你自己的真实轨迹去测；这只是改一行配置，外加一个下午。</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>抢占是智能体特有的那种失败，而它是一次重算</h3>
+    <p>预算决定工作如何交错。抢占决定的是「根本没地方放这些工作时会怎样」，而这正是智能体负载受到的伤害与聊天负载不同之处。</p>
+    <p>vLLM 的调优文档写明：在 V1 中，默认抢占模式是 <code class="inline">RECOMPUTE</code> 而非 <code class="inline">SWAP</code>，理由是在 V1 架构下重算的开销更低；V1 根本不会把 KV 缓存换页到主机内存，而换页主要留给 beam search 这类多序列请求——那里不支持重算。机制上讲，调度器挑一个牺牲者，释放它的 KV 块，把它已计算的 token 数清零，再把它送回等待队列；等到有足够缓存腾出来，它才会再跑一次。</p>
+    <p>把这件事放到两种负载上去读，这种不对称相当严重：</p>
+<pre class="standalone"><span class="c-cm"># cost of one preemption = re-prefill of everything computed so far</span>
+
+chat turn preempted at token 600 of its output
+  prompt 800 tok  ->  re-prefill    800 tok      (~1 step at a 2048 budget)
+
+agent turn preempted at step 14 of a trajectory
+  prompt 40,000 tok (history + tool results + schemas)
+  re-prefill 40,000 tok  ->  ~20 steps at a 2048 budget, competing
+                             with every other request in the queue
+
+<span class="c-out">same event, two orders of magnitude apart in cost</span></pre>
+    <p>智能体被抢占的次数也更多，而原因与运气无关。自建推理栈上的容量，是并发序列数乘以上下文长度——这套算术在<a class="xref" href="/zh/operations/agentops/self-hosted-inference-for-agents">自建推理</a>里——而一个智能体请求会在整整一轮的时间里占着它那一份，包括它等待某个工具的那几秒或几分钟。长命、长上下文的序列，恰恰就是会耗尽缓存池的那个总体；于是受抢占之害最深的负载，正是引发抢占的那一个。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>让重算还能忍受的是前缀缓存——而同一份压力正在把它逐出</h3>
+    <p>有一项缓解措施，而且正是它让这整套安排在实践中还能走得通：一个被重算的请求，不必重算那些仍在前缀缓存里的 token。智能体的下一轮大体上就是上一轮的前缀，所以在顺利的情况下，一个被抢占的智能体请求回来后，会在前面那三万九千个 token 上命中缓存，只为变化的部分付钱。</p>
+    <p>陷阱在于，这是同一份内存。抢占之所以发生，是因为 KV 缓存耗尽；而装着你那段可复用前缀的块就在这份缓存里；一个压力大到开始抢占的池子，也正是一个正在逐出的池子。于是这项缓解措施恰恰在最需要它的时候最无力，而且这种失败是双峰的而非渐变的——前缀命中几乎不花钱，前缀未命中则要付一次完整的重新预填充，中间没有过渡。这就是为什么平均时延看起来没事而长尾不是，以及为什么该看的是分布而不是均值。预算那一侧见 <a class="xref" href="/zh/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">面向智能体循环的 KV 缓存预算</a>；而把同一段对话的下一轮路由回持有其缓存块的那个副本、为什么比把负载均匀摊开更值钱，见<a class="xref" href="/zh/concepts/cache-affinity">缓存亲和性</a>。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>盯抢占，别盯吞吐</h3>
+    <p>每秒 token 数是整个推理服务社区在优化的那个数字，而把它当作智能体健康度指标几乎毫无用处：当服务端重算一份它本已算过一遍的前缀时，这个数字反而会上升，因为重算也是 token。真正有意义的指标是这些：</p>
+    <ul>
+      <li><strong>每千次请求的抢占次数。</strong>vLLM 通过它的 Prometheus 指标暴露了一个抢占计数器。在一套健康的智能体部署里，这个值为零或接近零；持续的非零值意味着你在为预填充付两遍钱，而你的长尾时延有一个你能动手处理的机械成因。直接对它告警，而不是从时延里反推它。</li>
+      <li><strong>前缀缓存命中率，并带上轮次序号。</strong>命中率随着轨迹变长而下降，就是上面那个逐出的故事，它告诉你问题出在容量而不是路由。</li>
+      <li><strong>整轮时延，以分布的形式看。</strong>不是首 token 时延，不是每秒 token 数——而是从请求到工具调用完成的挂钟时间，取 p50 与 p99，这正是<a class="xref" href="/zh/operations/evaluation-and-observability/measuring-agent-latency">度量智能体时延</a>围绕着建起来的东西。一次抢占只会在这里显形为一个双峰的 p99，别处都看不见。</li>
+    </ul>
+    <p>关于超时有一点要当心：被抢占的请求回到的是<em>等待</em>队列，所以一个按观测到的中位时延设定的客户端超时，会在一个本来会成功的请求上触发；而那次重试，又给本就缺地方的池子添上一段崭新的长前缀。客户端的截止时间要按长尾来定，并且把超时归类为传输失败而非任务失败——这正是<a class="xref" href="/zh/operations/agentops/poison-tasks-and-dead-letter-queues">毒任务</a>所依赖的那条区分。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>到底该怎么设</h3>
+    <p>按这些杠杆值不值得去拉的顺序，从最便宜的开始：</p>
+    <ul>
+      <li><strong>先削上下文，再买内存。</strong>历史里的每一个 token 都是在整轮期间被占住的缓存。压缩、丢掉过期的工具结果、精简 schema，这些都能零硬件成本地换来容量，而且一旦真的发生抢占，它们也缩短了那次重算。</li>
+      <li><strong>提高分给 KV 缓存的那部分显存。</strong>对这个症状，vLLM 的文档首先指向 <code class="inline">gpu_memory_utilization</code>；它是唯一一个直接为你买到抢占余量的设定。</li>
+      <li><strong>保持前缀缓存开启，并为它做路由。</strong>按会话做粘性路由，对一支智能体机群的价值高于把负载均匀分摊。</li>
+      <li><strong>最后才加并行度或加卡。</strong>提高张量并行度或增加副本，才是一个确实偏小的池子的真正解法，也是最昂贵的、用来发现「其实你有个上下文纪律问题」的地方。</li>
+      <li><strong>把池子分开。</strong>有人盯着看的交互轮次，和后台的轨迹轮次，想要的预算方向相反；把它们跑在同一套部署上，意味着两边都拿不到自己想要的那个设定。</li>
+    </ul>
+    <div class="callout tip">
+      <p>这样做：把 vLLM 的抢占计数器和你的 p99 整轮时延放到同一张仪表盘上，一起看一个星期。如果抢占非零，就别再调 token 预算了——那不是你的问题——转而去要缓存余量：削减上下文、提高分给 KV 缓存的显存比例，并让路由把一段对话的下一轮送回持有其缓存块的那个副本。然后把整轮时延当作分布来量，因为一套会发生抢占的推理栈，它的均值一直看起来很健康——直到那一轮为自己的前缀付了两遍钱。</p>
+    </div>
+  </div>
+</section>

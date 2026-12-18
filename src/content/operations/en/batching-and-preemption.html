@@ -1,0 +1,86 @@
+<section class="phase">
+  <div class="phase-num">O41</div>
+  <div class="week">Operation · AgentOps: Deploy &amp; Operate</div>
+  <h2>Batching and preemption: what the scheduler throws away when the cache runs out.</h2>
+  <p class="goal">When KV cache runs out on a self-hosted stack, vLLM's V1 scheduler does not pause a request or page it to host memory — it frees that request's cache, resets its computed-token count and puts it back in the waiting queue to be computed again. For a chat turn that is a few hundred tokens of wasted prefill. For an agent at step fourteen it is the entire forty-thousand-token prefix, and whether that costs you milliseconds or a full re-prefill depends on a prefix cache that the same memory pressure is busy evicting.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Three inherited behaviours, all tuned on a workload you are not running</h3>
+    <p>Every modern inference server gives you the same three mechanisms, and they are good ones. They were tuned against chat traffic, and an agent inverts the shape of that traffic in exactly the dimension each mechanism cares about.</p>
+    <ul>
+      <li><strong>Continuous batching.</strong> Requests join and leave the running batch at step boundaries rather than waiting for a whole batch to finish. This is what keeps the GPU busy, and it is unambiguously right for both workloads.</li>
+      <li><strong>Chunked prefill.</strong> A long prompt's prefill is split across several steps so that it does not block the decode of everything already running. vLLM's V1 scheduler enables it by default wherever it can.</li>
+      <li><strong>A per-step token budget.</strong> <code class="inline">max_num_batched_tokens</code> caps how many tokens the server will process in one step, across all requests. This is the dial, and the next step is about which way to turn it.</li>
+    </ul>
+    <p>The workload difference is the whole of this page. A chat turn is a short prompt and a long stream of output, read by a human at reading speed. An agent turn is a long prompt and a short burst of output — a tool call, a few hundred tokens — consumed by a parser that does not care about rhythm, and then the next turn arrives carrying everything the last one did. Same server, opposite ratio.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The token budget is a TTFT-versus-smoothness dial, and agents sit on the unfashionable side of it</h3>
+    <p>The trade is mechanical. A small per-step budget means fewer prefill tokens are admitted per step, so running decodes are interrupted less and inter-token latency stays smooth — at the cost of taking more steps to get a long prompt through, which is time to first token. A large budget does the reverse: prompts clear fast, and a decode unlucky enough to share a step with a 32K prefill waits. vLLM's older tuning documentation gave the knob a default of 2048 and said plainly that smaller values achieve better inter-token latency because fewer prefills interrupt decodes.</p>
+    <p>Almost all public guidance optimises for smoothness, because almost all public guidance is about serving text to a person. Check whether that applies to you before inheriting it:</p>
+    <ul>
+      <li><strong>If the consumer is a parser,</strong> inter-token latency is close to irrelevant. A tool call that arrives in one jerky burst and a tool call that arrives smoothly are the same event. What you are buying with the budget is turn latency, and turn latency is dominated by prefill.</li>
+      <li><strong>If a human is watching tokens arrive,</strong> the usual advice holds and you should keep the budget modest — but note that this is usually the final answer turn only, not the twelve tool-calling turns before it.</li>
+      <li><strong>If you serve both from one deployment,</strong> you are averaging two populations into one dial, which is the same mistake <a class="xref" href="/operations/agentops/serving-agent-traffic">serving agent traffic</a> describes on the request side. Separate the pools before you tune either.</li>
+    </ul>
+    <div class="callout warn"><p>Treat published sweeps of this knob as directional. One third-party simulation across budgets from 512 to 16,384 tokens reported time to first token improving by only about 0.15 s while the worst decoder gap grew roughly nineteen-fold — a single simulator on one assumed workload, useful for the shape of the curve and not for your numbers. Measure it on your own trace; it is a one-line config change and an afternoon.</p></div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Preemption is the agent-specific failure, and it is a recompute</h3>
+    <p>The budget decides how work is interleaved. Preemption decides what happens when there is no room for the work at all, and this is where agent workloads take damage that chat workloads do not.</p>
+    <p>vLLM's optimisation documentation states that in V1 the default preemption mode is <code class="inline">RECOMPUTE</code> rather than <code class="inline">SWAP</code>, on the grounds that recomputation has lower overhead in the V1 architecture; V1 does not page KV cache out to host memory at all, and swapping survives mainly for multi-sequence requests such as beam search, where recompute is not supported. Mechanically, the scheduler picks a victim, frees its KV blocks, resets its computed-token count, and returns it to the waiting queue; it runs again when enough cache frees up.</p>
+    <p>Read that against the two workloads and the asymmetry is severe:</p>
+<pre class="standalone"><span class="c-cm"># cost of one preemption = re-prefill of everything computed so far</span>
+
+chat turn preempted at token 600 of its output
+  prompt 800 tok  ->  re-prefill    800 tok      (~1 step at a 2048 budget)
+
+agent turn preempted at step 14 of a trajectory
+  prompt 40,000 tok (history + tool results + schemas)
+  re-prefill 40,000 tok  ->  ~20 steps at a 2048 budget, competing
+                             with every other request in the queue
+
+<span class="c-out">same event, two orders of magnitude apart in cost</span></pre>
+    <p>Agents also get preempted more often, for a reason that has nothing to do with being unlucky. Capacity on a self-hosted stack is concurrent sequences multiplied by context length — the arithmetic in <a class="xref" href="/operations/agentops/self-hosted-inference-for-agents">self-hosted inference</a> — and an agent request holds its slice of that pool for the whole of a turn, including the seconds or minutes it spends waiting on a tool. Long-lived, long-context sequences are precisely the population that exhausts a cache pool, so the workload that suffers most from preemption is the workload that causes it.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Prefix caching is what makes a recompute survivable — and the same pressure evicts it</h3>
+    <p>There is a mitigation, and it is the thing that makes the whole arrangement workable in practice: a recomputed request does not have to recompute tokens that are still in the prefix cache. An agent's next turn is mostly the previous turn's prefix, so in the good case a preempted agent request comes back, hits cache on the first thirty-nine thousand tokens, and pays for only what changed.</p>
+    <p>The trap is that this is the same memory. Preemption happens because KV cache is exhausted; the blocks holding your reusable prefix are in that cache; and a pool under enough pressure to start preempting is a pool that is evicting. So the mitigation is weakest exactly when it is needed, and the failure is bimodal rather than gradual — a prefix hit costs nothing and a prefix miss costs a full re-prefill, with no middle. That is why average latency looks fine while the tail does not, and why the shape to watch is the distribution, not the mean. See <a class="xref" href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV-cache budgeting for agent loops</a> for the budgeting side, and <a class="xref" href="/concepts/cache-affinity">cache affinity</a> for why routing the next turn of a conversation back to the replica that holds its blocks is worth more than balancing load evenly.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Watch preemptions, not throughput</h3>
+    <p>Tokens per second is the number the serving community optimises and it is nearly useless as an agent health metric: it rises when the server recomputes a prefix it has already computed once, because recomputation is tokens. The metrics that mean something:</p>
+    <ul>
+      <li><strong>Preemptions per thousand requests.</strong> vLLM exposes a preemption counter through its Prometheus metrics. In a healthy agent deployment this is zero or close to it; a sustained nonzero value means you are paying for prefill twice and your tail latency has a mechanical cause you can act on. Alert on it directly rather than inferring it from latency.</li>
+      <li><strong>Prefix cache hit rate, with turn number attached.</strong> A hit rate that falls as trajectories lengthen is the eviction story above, and it tells you the problem is capacity rather than routing.</li>
+      <li><strong>Whole-turn latency as a distribution.</strong> Not time to first token, not tokens per second — the wall-clock from request to completed tool call, at p50 and p99, which is what <a class="xref" href="/operations/evaluation-and-observability/measuring-agent-latency">measuring agent latency</a> is built around. A preemption shows up here as a bimodal p99 and nowhere else.</li>
+    </ul>
+    <p>One caution on deadlines: a preempted request goes back to the <em>waiting</em> queue, so a client timeout set from observed median latency will fire on a request that is going to succeed, and the retry adds a fresh long prefix to the pool that is already short of room. Size client deadlines against the tail, and classify a timeout as transport rather than task failure — the distinction <a class="xref" href="/operations/agentops/poison-tasks-and-dead-letter-queues">poison tasks</a> turns on.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What to actually set</h3>
+    <p>In the order the levers are worth pulling, cheapest first:</p>
+    <ul>
+      <li><strong>Cut context before you buy memory.</strong> Every token of history is cache held for the life of the turn. Compaction, dropping stale tool results and trimming schemas buy capacity at no hardware cost, and they shorten the recompute when a preemption does happen.</li>
+      <li><strong>Raise the share of the card given to KV cache.</strong> vLLM's documentation points at <code class="inline">gpu_memory_utilization</code> first for exactly this symptom; it is the one setting that directly buys headroom against preemption.</li>
+      <li><strong>Keep prefix caching on and route for it.</strong> Sticky routing by conversation is worth more to an agent fleet than even load distribution.</li>
+      <li><strong>Only then add parallelism or cards.</strong> More tensor-parallel degree or more replicas is the real fix for a genuinely undersized pool, and the most expensive place to discover you had a context-discipline problem.</li>
+      <li><strong>Separate the pools.</strong> Interactive turns a person watches and backend trajectory turns want opposite budgets; running them on one deployment means neither gets the setting it wants.</li>
+    </ul>
+    <div class="callout tip">
+      <p>Do this: put vLLM's preemption counter on the same dashboard as your p99 turn latency and look at them together for a week. If preemptions are nonzero, stop tuning the token budget — it is not your problem — and go after cache headroom: trim context, raise the memory fraction given to KV cache, and make the router send a conversation's next turn back to the replica holding its blocks. Then measure whole-turn latency as a distribution, because a stack that preempts is a stack whose average looks healthy right up until the turn that pays for its prefix twice.</p>
+    </div>
+  </div>
+</section>
