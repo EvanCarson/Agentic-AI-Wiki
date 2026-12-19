@@ -1,0 +1,102 @@
+<section class="phase">
+  <div class="phase-num">G15</div>
+  <div class="week">Deep Dive · Multi-Agent Systems</div>
+  <h2>Authority does not fan out, so a subagent that needs a human has only bad options.</h2>
+  <p class="goal">Tools fan out to your subagents; the human does not, and the gap is where fan-outs quietly turn into incidents. A subagent has no channel to the person who approved the run, so every gated action inside a branch resolves one of three ways — it hangs in a turn nobody is watching, it gets auto-approved because someone confused "this tool is available" with "this tool is permitted," or it comes back as a sentence the parent must re-execute. Only the third is correct, and it dictates the design: subagents return findings, the parent performs changes.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The subagent's only outbound channel is a report, and the platform treats it as data.</h3>
+
+    <p>Start from what actually crosses the boundary. In the Claude Agent SDK, a non-fork subagent's context holds its own system prompt, the prompt string the Agent tool was called with, inherited tool definitions, project CLAUDE.md and the main session's extended-thinking configuration. It does <em>not</em> hold the parent's conversation history or the parent's system prompt. Coming back the other way, "intermediate tool calls and results stay inside the subagent; only its final message returns to the parent" — and the parent "may summarize it in its own response." <a class="xref" href="/deep-dives/multi-agent-systems/what-a-subagent-inherits">What a subagent inherits</a> takes the inbound half apart; this essay is about the outbound half, which is one message wide.</p>
+
+    <p>One message is not a channel you can ask a question through. There is no "the subagent raised a dialog" path, because the dialog belongs to a conversation the subagent is not in. Whatever the subagent wants from a person, it can only <em>describe</em>.</p>
+
+    <p>And the platform is explicit that the description is not trusted. From Claude Code v2.1.210, "Claude Code scans the final report for instruction-shaped patterns before the parent reads it." Read that as a design statement rather than a feature note: the vendor has decided that a subagent's output addressed to the parent as an instruction is a risk to be filtered. A report is evidence. It is not an order, and it is certainly not an authorisation.</p>
+
+    <div class="callout">
+      <p>This is the asymmetry the whole page turns on. Capability flows <em>down</em> — a subagent can be handed Bash, Edit and your MCP servers in one line of config. Authority does not flow <em>up</em> — nothing a subagent produces can create permission that did not already exist. Design as if the second sentence is enforced, because it is.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>"Available" and "permitted" are two different axes, and the config makes them look like one.</h3>
+
+    <p>The single most load-bearing sentence in the SDK's subagent reference is a clause in a table: a subagent's <code class="inline">tools</code> array is an "array of tool names available to this agent; <strong>listing one doesn't pre-approve it</strong>." Approval is a separate mechanism — <code class="inline">permissionMode</code> on the agent definition, with the documentation noting that "the subagent inheritance rules decide when it applies," plus the allow and deny rules that govern the session as a whole.</p>
+
+    <p>So a subagent definition has two knobs that read like one. The honest matrix:</p>
+
+    <ul>
+      <li><strong>Available and permitted.</strong> The subagent acts, no human involved. Correct for read-only work. A reviewer with <code class="inline">tools: ["Read", "Grep", "Glob"]</code> is the canonical safe shape, and it is safe because of what is absent from the list, not because of a mode.</li>
+      <li><strong>Available and <em>not</em> permitted.</strong> This is the trap. The subagent will try, because the tool is in its context and its prompt tells it to finish the job. What happens next is a function of your permission configuration rather than your topology — and in an unattended fan-out there is no approver, so the outcome ranges from a blocked call the subagent then works around, to a branch that stalls.</li>
+      <li><strong>Not available.</strong> The subagent plans the action and reports it. This is the only state that is legible from outside, and it is the one you want for anything gated.</li>
+    </ul>
+
+    <p>The practical failure is the middle row, and it has a specific smell in a transcript: a subagent that was asked to fix something returns a confident narrative of having fixed it, assembled from the tool calls that <em>did</em> succeed plus an inference about the one that did not. The parent summarises the report. Nobody lies; the information was simply never carried. <a class="xref" href="/concepts/auto-approval-and-allowlists">Auto-approval and allowlists</a> is where the per-tool decision gets made, and a fan-out is exactly the context in which a permissive allowlist stops being a convenience and becomes the policy.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The default is background, so a stalled branch is invisible by construction.</h3>
+
+    <p>Timing makes the above worse than it reads. By default a subagent the main agent spawns runs in the background: the Agent tool result carries <code class="inline">status: "async_launched"</code> and "the report arrives in a later turn." Claude blocks only when its next action needs the report, in which case the call returns <code class="inline">status: "completed"</code>.</p>
+
+    <p>Put those together with an approval gate and the geometry is bad. The person who started the run is watching the parent's turn. A subagent that needs them is, by default, waiting in a turn that is not on screen, inside a conversation that produces no user-visible output until it finishes. There is no queue, no badge and no notification, because from the parent's point of view nothing has happened yet — which is precisely what a healthy background subagent also looks like.</p>
+
+    <p>The other three ways a branch can go quiet are worth knowing by name, because none of them produces an error in the place you are looking:</p>
+
+    <ul>
+      <li><strong>Concurrency.</strong> Past the limit (<code class="inline">CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS</code>, default at least 20) Claude Code "refuses to spawn another subagent, returning <code class="inline">Concurrent subagent limit reached</code>" — delivered as a <code class="inline">tool_result</code> block, and "Claude receives the same block as the Agent tool's result." Resource exhaustion arrives as prose the model has to interpret.</li>
+      <li><strong>Budget.</strong> At <code class="inline">maxBudgetUsd</code> the runtime "refuses to spawn more subagents, returning <code class="inline">Budget limit reached</code>, and stops background subagents that are still running," ending the turn with <code class="inline">error_max_budget_usd</code>. Work in flight is killed, not drained.</li>
+      <li><strong>API errors.</strong> "An API error that ends the subagent early, such as a rate limit, is never delivered as its result." A branch can simply not report.</li>
+    </ul>
+
+    <p>A fan-out therefore has four distinct silences — waiting on a human, refused for concurrency, killed for budget, and died without a result — and your parent sees the same nothing for all four. <a class="xref" href="/deep-dives/multi-agent-systems/terminating-a-multi-agent-run">Terminating a multi-agent run</a> covers how to tell them apart; the point here is that "needs a human" is one of the four, and it is the only one a deadline will not resolve.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Hoist the gate: subagents return findings, the parent performs changes.</h3>
+
+    <p>The rule that falls out of all of this is structural rather than clever. <strong>Every action that requires a human belongs in the parent, before or after the fan-out, never inside it.</strong> Subagents are for the part of the work whose output is information.</p>
+
+    <p>Concretely, split any delegated task at the approval boundary:</p>
+
+<pre class="standalone"><span class="c-cm"># Wrong: the gate is inside the branch, where no approver exists</span>
+<span class="c-fn">Agent</span>(migration-runner) <span class="c-kw">-&gt;</span> plans + <span class="c-err">applies</span> the migration
+
+<span class="c-cm"># Right: the branch produces an artifact; the parent asks and acts</span>
+<span class="c-fn">Agent</span>(migration-planner) <span class="c-kw">-&gt;</span> writes migration.sql + a risk note
+<span class="c-cm"># ...parent collects every branch's artifact, asks once, then:</span>
+<span class="c-fn">apply_migration</span>(path)                 <span class="c-cm"># one gated call, in the parent</span></pre>
+
+    <p>Three things improve at once, and the third is the one people miss. The approval moves to where the approver is. The <a class="xref" href="/concepts/blast-radius">blast radius</a> of a confused branch drops to "a file nobody ran." And the human is asked <em>once</em>, about a reviewable artifact, instead of <em>n</em> times about actions whose context they cannot see — which is the difference between a review queue and an alarm. Six subagents each asking "shall I proceed?" is not oversight; it is a <a class="xref" href="/playbooks/agent-ux-and-human-interaction/review-queues-for-agent-output">review queue</a> with no reviewable content, and approval fatigue sets in at about the third one.</p>
+
+    <p>Enforce the split in config rather than in the prompt. Give the planner subagent a <code class="inline">tools</code> list without the mutating tool at all — not a list that includes it plus an instruction to ask first. An instruction is a preference; an absent tool is a fact. For the cases where a subagent genuinely must be able to write, <code class="inline">disallowedTools</code> accepts server-level patterns such as <code class="inline">mcp__server__*</code> or <code class="inline">mcp__*</code>, which is the cheapest way to strip a whole class of side-effecting capability from a branch while leaving the filesystem tools it needs.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Some decisions cannot be delegated at all, and the fan-out is where that gets tested.</h3>
+
+    <p>Hoisting handles the mechanical problem. There is a second class of case where even the parent should not be the one deciding, and a fan-out is unusually good at smuggling it past you: the work arrives pre-chunked, each chunk looks routine, and the decision that was never anyone's to make is distributed across six reports that each ask for a small yes.</p>
+
+    <p>The test is not how risky the individual action is, it is whether a person is accountable for the <em>aggregate</em>. Six subagents each closing one customer ticket is six routine actions and one unreviewed policy about which customers get closed. <a class="xref" href="/concepts/non-delegable-decisions">Non-delegable decisions</a> gives the taxonomy; the fan-out-specific addition is that <strong>granularity launders accountability</strong>. If the answer to "who approved this?" is "the parent, six times, from summaries," then nobody approved the thing that actually happened.</p>
+
+    <p>Two practices keep this visible. First, have the parent report the aggregate before it acts, not each branch's recommendation: "six tickets, four closures, two escalations, all in the same product area" is a decision a person can engage with. Second, make the parent's gated call carry an identifier the human can audit afterwards rather than values the model composed from reports — the same discipline the <a class="xref" href="/operations/safety-and-security/human-in-the-loop">human-in-the-loop runbook</a> applies to single-agent gates, which does not weaken merely because the work came back in pieces.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>When a subagent really does need to ask, and what to build instead.</h3>
+
+    <p>There is one legitimate pattern that looks like a subagent asking a human, and it is worth naming so you can tell it apart from the broken version: the subagent ends early and returns the question as its report, and the parent decides whether to ask the person and then <em>re-dispatches</em> with the answer in the new prompt. Resumption makes this cheap — a subagent can be resumed with its full history intact by passing <code class="inline">resume: sessionId</code> and the <code class="inline">agentId</code> that appears in the Agent tool result, so the branch does not restart from nothing.</p>
+
+    <p>That is a question-shaped report, not a channel, and the distinction is exactly the one from STEP 1: the parent treats the question as data, forms its own view, and asks on its own authority. Anything that tries harder than this — a subagent writing to a shared approval store, or an MCP tool whose job is to interrupt a human — has reinvented a notification system without the oversight model that makes one safe, and <a class="xref" href="/playbooks/agent-ux-and-human-interaction/supervising-concurrent-agents">supervising concurrent agents</a> is where that gets designed properly.</p>
+
+    <div class="callout tip">
+      <p><strong>Do this.</strong> Audit each subagent definition for one thing: can it take an action that, in the single-agent version of this system, would have prompted a human? If yes, remove the tool from its <code class="inline">tools</code> list — do not add an instruction asking it to check first — and move that call into the parent, after the fan-out, as one gated step over the collected artifacts. Then bound the silences, because they are indistinguishable from the one you care about: set <code class="inline">maxBudgetUsd</code> and <code class="inline">CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS</code> explicitly rather than inheriting a default of "at least 20," give every branch a <code class="inline">maxTurns</code> so a stuck one returns a report marked partial instead of nothing, and have the parent reconcile the branches it dispatched against the reports it received before it summarises — a branch that produced no result is not a branch that found nothing. If you are running Opus 5, do this first rather than eventually: it "delegates to subagents more readily than earlier models," so a prompt that used to produce one agent now produces a tree, and the limits are what make that tree bounded.</p>
+    </div>
+  </div>
+</section>
