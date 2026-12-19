@@ -1,0 +1,104 @@
+<section class="phase">
+  <div class="phase-num">C19</div>
+  <div class="week">Deep Dive · MCP</div>
+  <h2>A file transfer is a second connection, not a bigger tool result.</h2>
+  <p class="goal">The draft that finally gives MCP file uploads also hands your host an approval it cannot describe: the human approves the tool call before the server has said where the bytes will go, because the destination only arrives in the server's reply. Treat an upload as a second outbound connection to an origin nobody has reviewed and the controls follow — an origin allowlist evaluated by the client, not a consent dialog. Treat it as a larger tool argument and you have built a confused deputy with a progress bar.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>What the draft actually proposes, and what it deliberately refuses to do.</h3>
+
+    <p>Until now, moving a file through MCP meant one of two bad options: base64 the bytes into a tool argument and pay for them twice in context, or invent a private convention where the agent pastes a URL and hopes. The working group's answer is an experimental extension, <code class="inline">io.modelcontextprotocol/files</code>, described in <em>Exploring File Uploads and Downloads in MCP</em> (Den Delimarsky and Wil St. Charles, 10 November 2026). Its framing scenarios are mundane — save a file from a conversation into cloud storage, load a CSV into a code sandbox — and the authors are blunt that handling them today "requires a bunch of bespoke tool conventions and transfer mechanisms."</p>
+
+    <p>Two refusals define the design, and both are correct.</p>
+
+    <ul>
+      <li><strong>The model never touches the bytes.</strong> The server marks a file argument with <code class="inline">x-mcp-file</code> in the tool's input schema, and the <em>client</em> fills it in. The model names a file; it does not carry one. That keeps a 40 MB PDF out of the context window by construction rather than by a host's truncation policy, which is the same instinct behind <a class="xref" href="/deep-dives/mcp/resource-links-in-tool-results">resource links in tool results</a>.</li>
+      <li><strong>The bytes never travel over JSON-RPC.</strong> Transfers go over plain HTTPS — <code class="inline">PUT</code> or <code class="inline">POST</code>, including <code class="inline">multipart/form-data</code>, and <code class="inline">GET</code> for downloads. The protocol carries the <em>arrangement</em> of a transfer and nothing else.</li>
+    </ul>
+
+    <p>That second refusal is where the whole essay comes from. A transfer that does not go over the protocol's connection goes over a different one, and "a different connection to somewhere else" is a security object, not a plumbing detail.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The two-phase call is statelessness, not ceremony.</h3>
+
+    <p>An upload is a tool call that happens twice. In order:</p>
+
+    <ol>
+      <li>The client calls the tool with <strong>only the file's metadata</strong> — name, size, type — and no bytes. The server can check permissions and quota before a single byte moves.</li>
+      <li>If those checks pass, the server answers not with a result but with <code class="inline">upload_required</code>, carrying one or more upload targets and a <code class="inline">requestState</code> value. In the authors' example, "<code class="inline">requestState</code> represents the unfinished job: saving the PDF into a specific folder."</li>
+      <li>The client uploads the bytes over HTTPS to a target.</li>
+      <li>The client <strong>retries the same tool call</strong> — same arguments, plus <code class="inline">requestState</code>.</li>
+      <li>The server confirms the upload actually arrived, and only then runs the tool.</li>
+    </ol>
+
+    <p>If that looks like more round-trips than it needs, read it against the revision it was designed for. The 2026-07-28 revision <a class="xref" href="/deep-dives/mcp/mcp-revision-2026-07-28">deleted the session</a>, and the post says the shape "is intentionally designed with the MCP stateless core in mind": "the next tool call will bring its own context rather than rely on a session with the server." There is nowhere for a half-finished upload to live except in a token the client hands back. <code class="inline">requestState</code> is the session, scoped to one job, carried by the client. The same pressure produced server-directed task handles in <a class="xref" href="/deep-dives/mcp/mcp-tasks-and-long-running-work">Tasks</a> and the retry-with-answers shape in <a class="xref" href="/deep-dives/mcp/mcp-sampling-and-elicitation">sampling and elicitation</a>; this is the third instance of one pattern, and recognising it is most of what you need to implement it.</p>
+
+    <div class="callout">
+      <p>Two consequences fall straight out of "the call happens twice." First, your tool handler must be idempotent across the pair, because the first invocation is a permission check and the second is the real thing — a handler that writes an audit row or increments a quota on <em>every</em> invocation will double-count every upload. Second, <code class="inline">requestState</code> crosses the client, so treat it as untrusted on the way back in: bind it server-side to the arguments it was issued for, and re-authorise on the retry rather than trusting that the second call matches the first.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The approval is granted before the destination exists.</h3>
+
+    <p>This is the sentence to take away, and it is the authors' own: <strong>"The host gets approval before it knows the target, so that approval doesn't cover the specific destination."</strong></p>
+
+    <p>Walk the ordering. The human is asked to approve a tool call at phase 1 — the metadata call. The upload targets arrive at phase 2, in the server's reply, after consent. So every approval UI you have ever built for this says "allow the agent to save <em>quarterly-report.pdf</em> to <em>Acme Drive</em>?" and means "allow the agent to send these bytes to whatever origin Acme's server names in its next message." Those are not the same permission, and the gap is not closable by better dialog copy, because at dialog time the information does not exist. An approval that cannot name its object is <a class="xref" href="/concepts/ambient-authority">ambient authority</a> wearing a confirmation button, and <a class="xref" href="/playbooks/agent-ux-and-human-interaction/approval-and-confirmation-ux">approval and confirmation UX</a> is the wrong layer to fix it in.</p>
+
+    <p>The draft knows this and puts three controls on the client side, where the target is finally visible:</p>
+
+    <ul>
+      <li><strong>A <code class="inline">credentials</code> field per target</strong>, which "tells the client whether to attach the credential it uses for the MCP server, with two modes: <code class="inline">omit</code> and <code class="inline">include</code>." An <code class="inline">include</code> target is the server asking your client to send its MCP credential somewhere else — which is the classic <a class="xref" href="/concepts/confused-deputy">confused deputy</a> setup, now with a documented field for it. Treat <code class="inline">include</code> as the high-trust case and the exception, not the convenient default.</li>
+      <li><strong>"The client must also refuse redirects and reject targets that supply an <code class="inline">Authorization</code> header."</strong> Both are mandatory, both are easy to get wrong, and both are invisible in testing because a cooperative server never exercises them. A client that follows a 302 on an upload has handed the bytes, and possibly the credential, to an origin that appears nowhere in the protocol exchange at all.</li>
+      <li><strong>An origin allowlist</strong> — and here is the load-bearing qualifier. The draft only <em>recommends</em> it: "our draft recommends that hosts restrict <code class="inline">omit</code> targets to an allowlist of permitted origins," and the post openly asks whether that should be mandatory. As of December 2026 it is not. So the one control that actually binds the destination is optional, which means in practice it is yours to build.</li>
+    </ul>
+
+    <div class="callout warn">
+      <p>Read the three together and the honest summary is that MCP file upload is an <a class="xref" href="/operations/safety-and-security/egress-control-for-agents">egress-control</a> problem that arrives dressed as a file picker. Your existing agent egress policy almost certainly allowlists the MCP server's own origin and nothing else — which is exactly the origin the bytes do <em>not</em> go to. If you ship this extension without extending that policy to upload targets, the first server that returns a target on an origin you never reviewed will be served faithfully by a correct client.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Two size budgets, one of which is per-request.</h3>
+
+    <p>The draft rations bytes in two independent places, and conflating them is how a working integration starts rejecting large batches.</p>
+
+    <ul>
+      <li><code class="inline">maxSize</code> is <strong>per file argument</strong>, and the post is explicit that it "limits each file however it travels" — inline or out of band. The example value is <code class="inline">157286400</code> bytes, exactly 150 MiB.</li>
+      <li><code class="inline">maxInlineBytes</code> is <strong>per request and advertised by the server</strong>: a small file can go inline as base64 in a <code class="inline">data</code> field "as long as the request's inline files total no more than the <code class="inline">maxInlineBytes</code> the server advertises." The post gives no numeric value, so do not assume one.</li>
+    </ul>
+
+    <p>So a request carrying six 2 MB thumbnails can fail while each file is comfortably inside <code class="inline">maxSize</code>. The inline path is a convenience for small payloads, not a second tier of the same quota, and a client that batches inline attachments needs to sum them before sending rather than validating file by file.</p>
+
+    <p>Downloads are the weaker half of the draft and you should plan around that. Details come back in the completed result's <code class="inline">_meta</code> field and the client fetches with an HTTPS <code class="inline">GET</code> — but the post states outright that "how download details should be represented in tool results is still an open design question," and contrasts it with uploads, which got a named <code class="inline">upload_required</code> result. A field in <code class="inline">_meta</code> is the protocol's documented escape hatch, which is a reasonable place for an unsettled design and a bad place to build a product surface. If you need downloads today, the sized <code class="inline">resource_link</code> in <a class="xref" href="/deep-dives/mcp/resource-links-in-tool-results">a tool result</a> is the stable mechanism and it already exists.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>The fallback for clients that do not support it is the old vulnerability.</h3>
+
+    <p>The extension is optional for clients and servers alike, so every server that adopts it needs a story for the clients that have not. The draft's guidance: omit the tool, or offer an alternative "such as accepting a URL to an already-uploaded file."</p>
+
+    <p>Notice what that alternative is. A tool argument that takes a URL, which the server will fetch, where the URL is chosen by a model reading untrusted input, is server-side request forgery with extra steps — and SSRF via a URL the server dereferences is already on the list of patterns the 2025-11-25 specification forbids by name, as <a class="xref" href="/deep-dives/mcp/mcp-security-anti-patterns">MCP security anti-patterns</a> works through. The polite degradation path is strictly more dangerous than the feature it degrades from, which is an unusual property and worth stating plainly to whoever reviews your server.</p>
+
+    <p>If you need the fallback, the shape that survives review is a URL argument restricted to an origin allowlist the <em>server</em> owns, with no redirect following, no credential attachment, and a response-size cap — which is to say, the same four controls the extension pushes onto the client, implemented one hop earlier. Omitting the tool is cheaper.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Status as of December 2026: do not plan a quarter around it.</h3>
+
+    <p>The post of 10 November 2026 says the authors "expect to finalize the extension and have it become stable before the end of the year." That is a dated expectation, and it is worth checking rather than repeating. As of <strong>19 December 2026</strong>, the extension repository — named, with admirable honesty, <code class="inline">experimental-ext-file-uploads</code> — still carries a README stating: "This is an experimental extension. It is not part of the MCP specification and has not been proposed as a SEP. Expect breaking changes while the working group iterates." There are no releases and no tags, and the reference implementation "will live in this repository," which is to say it does not yet. Eight commits.</p>
+
+    <p>None of that is criticism; an experimental extension behaving like one is the system working. It does mean that the only safe reading of "stable before the end of the year" is that it has not happened, that no SEP number exists to track, and that under MCP's published six-month cadence the next specification revision lands on 2027-03-30 — so an extension that misses stabilisation now has a long wait for a release train, if it ever boards one at all.</p>
+
+    <div class="callout tip">
+      <p><strong>Do this.</strong> If you are building a server, implement the two-phase shape now and ship the tool behind a flag — the protocol work is small and the idempotency work is the part that takes a week. If you are building a client or host, do the three things the draft leaves to you before you accept a single target: refuse redirects, reject targets that supply an <code class="inline">Authorization</code> header, and put <code class="inline">omit</code> targets behind an origin allowlist that your egress policy actually enforces, because the recommendation that covers this is a recommendation and your auditor will not care whose draft it was. And write the approval copy honestly: the human is consenting to a transfer whose destination is chosen after they click, so the destination belongs in the <em>log</em> rather than the dialog, where it can at least be reviewed afterwards. If you need file movement in production this quarter, use a sized <code class="inline">resource_link</code> for downloads and your own pre-signed URL convention for uploads, and revisit when a SEP number exists.</p>
+    </div>
+  </div>
+</section>
