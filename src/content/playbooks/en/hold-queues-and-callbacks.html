@@ -1,0 +1,116 @@
+<section class="phase">
+  <div class="phase-num">V30</div>
+  <div class="week">Playbook · Voice &amp; Realtime Agents</div>
+  <h2>Hold, queues and callbacks.</h2>
+  <p class="goal">Hold is the only stretch of a voice agent's call where the model has nothing to do and every other meter keeps running — on a Twilio ConversationRelay path, about 8.4 cents a minute of pure waiting against roughly zero tokens, as of December 2026. It is therefore the one place you can downgrade the entire stack without touching quality, and almost nobody does: a twenty-minute queue costs $1.68 on the realtime path and $0.37 on a bare media stream, which is more than the whole four-minute conversation you were optimising. Detect hold, demote the stack, never speak into the music, and take the callback whenever it is offered.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Price the wait before you engineer it.</h3>
+
+    <p>Published US rates, December 2026. Twilio lists ConversationRelay at $0.07 per minute, Media Streams at $0.0044 per minute, outbound calls to the US and Canada at $0.014 per minute, and inbound local at $0.0085 per minute plus $1.15 a month for the number. Those stack: the realtime conversational path is the relay fee <em>plus</em> the voice minute.</p>
+
+    <pre class="standalone"># One 20-minute hold, same call, two media paths (US list prices, Dec 2026)
+realtime path   (0.070 + 0.014) * 20  = 1.680   # ConversationRelay + outbound minute
+demoted path    (0.0044 + 0.014) * 20 = 0.368   # Media Streams + outbound minute
+saving per hold                        = 1.312   # 4.6x, for zero quality cost
+# For scale: a 4-minute connected conversation at ~0.12 $/min of clock
+# meters plus tokens comes to about 0.50 in total.</pre>
+
+    <p>Two things fall out of that arithmetic. The first is that waiting can cost several times the conversation it is waiting for, which is a sentence nobody's cost model contains. The second is that the usual levers do not apply here: there are no tokens to trim, no turns to remove, no model to make cheaper, because nothing is happening. The only available lever is the media path itself. See <a class="xref" href="/operations/economics-roi/cost-of-a-voice-minute">the cost of a voice minute</a> for the five meters, and <a class="xref" href="/operations/economics-roi/the-cost-of-an-idle-agent">the cost of an idle agent</a> for the text-side version of the same mistake.</p>
+
+    <div class="callout">
+      <p>Check your own invoice before trusting any of these figures, including these. Vendor rates move, bundles differ on what they include, and a headline per-minute number on a hosted voice platform is routinely one meter out of four. The ratio is the durable part: a conversational media path costs multiples of a bare one, and hold is the stretch where you are paying for a conversation nobody is having.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Hold is a classifier verdict, not a transcript.</h3>
+
+    <p>The instinct is to let the speech-to-text layer tell you what is happening. It cannot: hold music transcribes to nothing, an echoey queue announcement transcribes to fragments, and a comfort-noise gap transcribes to silence that looks identical to a person thinking. The top-level loop of an outbound agent is a state machine over audio, and <a class="xref" href="/playbooks/voice-realtime-agents/calling-another-companys-ivr">calling another company's IVR</a> works the same classification from the menu-navigation side.</p>
+
+    <pre class="standalone"># States worth distinguishing, in the order they usually arrive
+RINGBACK      periodic tone, no media from the far end yet
+IVR_PROMPT    continuous speech, no pauses for you, often DTMF-cued
+HOLD_MUSIC    music: broadband, periodic, loops; near-constant energy
+HOLD_SILENCE  comfort noise or dead air with periodic "thank you for holding"
+HUMAN         speech followed by an actual pause  <-- the only one that matters
+VOICEMAIL     greeting then beep (see answering-machine detection)
+DEAD          no energy at all for N seconds; the far end dropped you</pre>
+
+    <p>Classify on audio features rather than on words: spectral flatness and periodicity separate music from speech cheaply, and a repeat detector catches a looping hold message after one cycle. Reserve the expensive path — full transcription, a model turn — for the <code class="inline">HUMAN</code> verdict. Teams that run streaming ASR continuously through a twenty-minute queue pay per-minute transcription for twenty minutes of music and get nothing usable from any of it.</p>
+
+    <p>One detail that bites: a queue that plays a recorded message every thirty seconds produces a repeating <code class="inline">HOLD_SILENCE</code>→<code class="inline">IVR_PROMPT</code>→<code class="inline">HOLD_SILENCE</code> cycle, and a naive classifier reads each announcement as a human returning. Require a pause that invites a response before you promote the state, not merely the presence of speech.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Demote the stack, and know what re-arming costs.</h3>
+
+    <p>Once the verdict is hold, nothing in the realtime path is earning its fee. The demotion has three parts, and the third is the one people forget.</p>
+
+    <ul>
+      <li><strong>Swap the media path.</strong> Move from the conversational relay to a plain media stream, or stop sending audio to the model entirely and keep only a lightweight local detector on the inbound frames. This is where the 4.6x lives.</li>
+      <li><strong>Suspend the model session, do not tear it down.</strong> Hold the conversation state in your own store — see <a class="xref" href="/operations/agentops/durable-state-and-resumability">durable state and resumability</a> — so that returning does not mean rebuilding context from scratch. A session that has to be re-primed with a 30,000-token prefix on re-arm has spent the saving on a cache miss.</li>
+      <li><strong>Budget the re-arm latency as a real number.</strong> A human who comes back on the line says "hello?" and waits about two seconds. Re-establishing a conversational media session, re-priming the model and generating a first utterance has to fit inside that window, or your cost saving reads to the far end as an abandoned call. Measure it, and if it does not fit, keep a cheap pre-recorded "Hi, thanks for taking the call —" to cover the gap while the stack comes up. The <a class="xref" href="/playbooks/voice-realtime-agents/latency-budget">latency budget</a> page is the arithmetic for that window.</li>
+    </ul>
+
+    <p>If re-arming cannot be made to fit, demote one notch rather than two: keep the session warm and drop only the transcription and synthesis meters. Partial demotion still removes the largest per-minute line on most bills.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Never speak into the music.</h3>
+
+    <p>Turn detection was trained on conversation, and a queue is not one. Hold music has the energy profile of continuous speech with no end-of-turn cues, so a silence-threshold endpointer either never fires or fires on the gap between tracks; a semantic turn model sees non-speech and reports low confidence that your code may be treating as "go ahead". Both failure modes end with the agent delivering its opening line to a recording — and then, because it believes it has spoken, carrying on as if the request were made.</p>
+
+    <p>That is the expensive bug on this page, because it is silent. The call completes, the transcript contains a perfectly good request, and nobody on the other end ever heard it. Guard it in two places:</p>
+
+    <ul>
+      <li><strong>Gate speech on the state machine, not on the turn detector.</strong> The agent may speak only in <code class="inline">HUMAN</code>, and promotion into <code class="inline">HUMAN</code> requires speech followed by a responsive pause.</li>
+      <li><strong>Make the first utterance a probe.</strong> Open with something short whose answer proves a listener — "Hi, am I through to the service desk?" — and require a response before saying anything that carries information. A recording will not answer; a person will. See <a class="xref" href="/playbooks/voice-realtime-agents/turn-taking-and-barge-in">turn-taking and barge-in</a> for why the barge-in path makes this worse rather than better.</li>
+    </ul>
+
+    <p>Log every promotion into <code class="inline">HUMAN</code> that was followed by no reply within four seconds. That counter is your false-positive rate, and it is the only way you will find out that a tenth of your calls are being conducted with hold music.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Take the callback — it is the only exit that keeps the task.</h3>
+
+    <p>A queue that offers a callback is offering to convert an unbounded wait into a scheduled interaction, and for an agent that trade is almost free: it has nothing to lose by hanging up and no memory to lose while it waits. Accept by default. The build work is on the return leg.</p>
+
+    <ul>
+      <li><strong>Give a number you control, never the user's.</strong> The callback must land on your telephony so the agent can resume; a callback to the user's own phone hands them a conversation they have no context for, five hours after they asked.</li>
+      <li><strong>Bind the inbound call to the task.</strong> Store the callback promise as a record — number dialled, task ID, expected window, the slot values already gathered — and key on the called number plus the caller's number. Without that, your inbound handler gets an unexplained call from a business whose queue it left.</li>
+      <li><strong>Expect the window to be wrong.</strong> Callback estimates are estimates. Hold the task open past the promised window, and decide in advance how many missed callbacks convert to a retry versus an escalation to a human operator — the same decision shape as <a class="xref" href="/playbooks/voice-realtime-agents/escalation-and-warm-transfer">escalation and warm transfer</a>.</li>
+      <li><strong>Re-confirm state on resumption.</strong> Anything time-dependent that you gathered before the hold — availability, a quoted price, an inventory count — may have moved during the wait. Re-read current values before acting on them; a result that was true forty minutes ago is the classic stale-slot failure.</li>
+    </ul>
+
+    <p>Detecting the offer is the easy half and still needs care: the offer usually arrives as an IVR prompt with a DTMF option, so send digits as named telephone-events rather than synthesising tones into the audio path, exactly as <a class="xref" href="/playbooks/voice-realtime-agents/telephony-and-pstn-integration">telephony and PSTN integration</a> describes.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Bound the wait, then schedule against what you measured.</h3>
+
+    <p>Hold time is unbounded and not yours to control, which means the only discipline available is your own cap. Set three, and log the minutes as a first-class metric rather than as a line inside call duration.</p>
+
+    <pre class="standalone"># Three caps, and what each one protects
+per_hold_cap      = 12 min   # one attempt; protects the per-call bill
+task_wait_budget  = 35 min   # summed across attempts; protects the deadline
+attempts          = 3        # protects you from a queue that never clears
+# Policy on expiry: hand back what you have, with the wait recorded.
+# Never let a hold expire into a silent failure -- the user asked a question
+# and "we waited 35 minutes and left" is a real answer to it.</pre>
+
+    <p>Then use the data. Hold minutes per callee, by hour of day, is a cheap thing to collect and it changes behaviour immediately: a business whose queue clears in 90 seconds at 08:10 and 19 minutes at 12:30 should be dialled at 08:10, and a task with a deadline should be scheduled against the observed distribution rather than against an average. <a class="xref" href="/operations/agentops/timeouts-and-deadline-budgets">Timeouts and deadline budgets</a> covers how that interacts with the rest of the run's clock.</p>
+
+    <p>Be honest about the trade-off in the cap: abandoning a queue loses your position, so a 12-minute cap on a 15-minute queue converts a long wait into three long waits and no answer. Caps belong on the task's total budget first, and on the individual attempt second.</p>
+
+    <div class="callout tip">
+      <p>Do these three in order, before any of the rest. Add a <code class="inline">HOLD</code> state to the call loop so the condition is nameable at all; stop sending hold audio to a paid transcription or relay path, which is the whole 4.6x; and gate the agent's first utterance behind a probe that requires an answer, so you stop talking to recordings. One afternoon's work, and the first and third of those will each be visible in a dashboard by the end of the week — on the bill and in the false-promotion counter respectively. The callback plumbing in STEP 5 is the larger build, and it is the one that turns waiting into something other than a loss; see <a class="xref" href="/blogs/hold-is-free-to-the-caller-now">hold is free to the caller now</a> for what this looks like from the other end of the line, where the business you are calling has just lost the relief valve its roster depends on.</p>
+    </div>
+  </div>
+</section>
