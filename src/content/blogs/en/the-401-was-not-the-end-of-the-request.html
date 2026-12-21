@@ -1,0 +1,133 @@
+<p class="lede">LiteLLM published five security advisories on 18 December 2026, and the arithmetic worth staring at is this: three of them need no credential at all, and two of those three are the proxy continuing to work on a request it had already refused. The gateway you put in front of your agents to hold the keys and meter the spend does not stop at <code>401</code> — it still writes the spend row, still bills the guardrail cost, still resolves the OAuth discovery document. Audit the paths that run after your gateway says no, because that is where three of the five live.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>All five were published on the same day by the same maintainer account, none has a CVE as of 21 December 2026, and four of the five share one set of patched versions.</p>
+
+  <table>
+    <thead>
+      <tr><th>Advisory</th><th>Severity</th><th>Caller needs</th><th>What it reaches</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>GHSA-6g5v-v6mm-qqfv</code></td><td>Critical, CVSS 9.9</td><td>Any valid virtual key</td><td>Provider keys and the proxy's environment, master key included</td></tr>
+      <tr><td><code>GHSA-pr9m-xfj5-j534</code></td><td>Critical, CVSS 9.8</td><td>Nothing</td><td><code>proxy_admin</code>, with no credentials at all</td></tr>
+      <tr><td><code>GHSA-w3rf-r5cc-8jcg</code></td><td>High, CVSS 8.8</td><td>Any valid virtual key</td><td><code>proxy_admin</code>, then commands in the container</td></tr>
+      <tr><td><code>GHSA-9wxp-g93x-vmcv</code></td><td>High, CVSS 8.2</td><td>Nothing</td><td>The spend ledger — enough to switch the whole proxy off</td></tr>
+      <tr><td><code>GHSA-p8hg-wgxh-3m7x</code></td><td>High, CVSS 7.5</td><td>Nothing</td><td>Hosts only the proxy can reach, cloud metadata among them</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/the-401-was-not-the-end-of-the-request/compare-what-the-caller-needs.svg" alt="Three columns: no credential at all covers three of the five advisories; any valid virtual key covers two; no advisory requires an admin or master key." width="900" height="300" loading="lazy" />
+    <figcaption>The column that matters is the left one. An admin key is never a prerequisite, because two of these hand it over.</figcaption>
+  </figure>
+
+  <p>Patched in <code>1.108.33</code>, <code>1.112.9</code>, <code>1.113.7</code> and <code>1.114.1</code> — except <code>GHSA-pr9m-xfj5-j534</code>, which was closed earlier and separately in <code>1.108.21</code> and <code>1.111.1</code>. The latest stable release, <code>1.114.2</code> on 19 December, is a bug-fix backport and not a security release; <code>1.114.1</code> is the one that carries the batch.</p>
+</section>
+
+<section>
+  <h2>The refusal is a branch, not a stop</h2>
+
+  <p>A gateway's authentication step reads like a wall. The request arrives, the key is checked, and either the request proceeds or it does not. What the five advisories describe is a proxy where "it does not" is simply a different code path — one that still touches the database, the ledger, and the network, with fewer checks than the path a valid key would have taken.</p>
+
+  <figure>
+    <img src="/blogs/the-401-was-not-the-end-of-the-request/arch-after-the-refusal.svg" alt="A request fails the key check and gets a 401, while three paths continue: a spend-log row written from request fields, a guardrail cost billed from the request body, and an OAuth route that never checks a key." width="900" height="400" loading="lazy" />
+    <figcaption>Every box to the right of the refusal is work the proxy does for a caller it has already rejected.</figcaption>
+  </figure>
+
+  <p>Take <code>GHSA-9wxp-g93x-vmcv</code>, the cheapest of the five to exploit and the easiest to dismiss. When a request fails, the proxy records the failure and bills any guardrail cost recorded against it. For requests rejected <em>at authentication</em>, it took that cost from the request body. So an unauthenticated caller chose a number, and the number was written to the spend log and the daily-spend tables as real money.</p>
+
+  <p>That is not a billing-accuracy bug, and this is the part worth reading twice. If <code>litellm_settings.max_budget</code> is set proxy-wide — which is exactly what a careful operator does — the forged amount counts toward it, and once the budget is exceeded the proxy rejects model requests from <strong>every key, the master key included</strong>, with <code>budget_exceeded</code>. It resolves when the budget period rolls over, and can be done again on the next period. A <a href="/operations/safety-and-security/denial-of-wallet-and-cost-attacks">denial-of-wallet attack</a> normally has to spend your money to hurt you. Here the ledger is writable directly, and the control you added to bound the damage is the mechanism that delivers it.</p>
+
+  <p><code>GHSA-pr9m-xfj5-j534</code> makes the pattern explicit. The advisory says it is not a separate vulnerability: it is the unauthenticated path to the injection in <code>GHSA-w3rf-r5cc-8jcg</code>, reachable "by a request that failed authentication, with no credentials," and the maintainers "closed off this path separately and earlier than the full fix in order to reduce risk." One flaw, two doors, and the door with no lock on it was shut first — in <code>1.108.21</code>, versions before the rest of the batch. Anyone who read a changelog and concluded they were patched in November was patched against the unauthenticated form only.</p>
+</section>
+
+<section>
+  <h2>A key restricted to one model was never a boundary</h2>
+
+  <p>The other two advisories need a valid virtual key, and both are worth reading as a statement about what a virtual key is.</p>
+
+  <p><code>GHSA-6g5v-v6mm-qqfv</code>, at CVSS 9.9, is a textbook interpretation conflict — CWE-436, and the advisory is classified that way. The proxy reads the request body twice: once at authentication, where it applies the key's restrictions on fields such as the target model and API base, and again in the route handler that does the work. For a form content type written in mixed case, "the authentication step read the body as empty, while the route handler read the same body as JSON." The restrictions therefore ran against an empty body, and the handler then used the real fields. Any holder of any valid key — explicitly including "a key limited to one model" — could point a provider request at an address of their choosing and receive the provider API key configured for that model, or read the proxy's environment variables, which hold the master key, the database URL and cloud credentials.</p>
+
+  <p>The fix is that authentication now reads the body the way the handler does. Note the trap in the configuration: setting <code>general_settings.parse_request_body_like_route</code> to <code>false</code> restores the old behaviour and reintroduces the issue. The documented workaround for anyone who cannot upgrade is to "reject requests whose <code>Content-Type</code> media type is not written in lowercase" at a reverse proxy — which is to say, normalise the bytes before two parsers can disagree about them. That generalises well beyond this proxy; it is the subject of <a href="/deep-dives/agent-security/two-parsers-one-decision">two parsers, one decision</a>.</p>
+
+  <p><code>GHSA-w3rf-r5cc-8jcg</code> is the chain. The proxy wrote certain request fields into spend logs without type checking, so "a crafted value in one of those fields could change the database query the proxy ran." That let the caller "create a <code>proxy_admin</code> user and a virtual key for it." A <code>proxy_admin</code> can then register a <code>custom_code</code> guardrail — a guardrail, the thing you add to constrain what passes through — "whose code escaped the sandbox it runs in and executed commands as the proxy process," exposing the master key, salt key, database URL and provider credentials in its environment. The advisory bounds it honestly: "The access stays within the LiteLLM container." That bound is only reassuring if the container is not the place you decided to keep every provider credential you own.</p>
+
+  <p>Three of the five are therefore reachable without a key, and the two that need one need only the weakest key you issue. If your threat model assumed that a per-model virtual key handed to a partner team was a containment measure, these advisories are the counter-example: the scope was enforced by the same process that executed the request, on a different reading of it. That is the argument <a href="/concepts/reference-monitor">the reference monitor</a> makes in the abstract, and this is what it looks like in a release note.</p>
+</section>
+
+<section>
+  <h2>The fifth one is the agent-shaped one</h2>
+
+  <p><code>GHSA-p8hg-wgxh-3m7x</code> has the lowest score of the batch and the most interesting shape, because it arrives through <a href="/concepts/what-is-mcp">MCP</a>. For an MCP server configured with <code>auth_type: oauth2</code> and no explicit endpoints, the proxy took the token and registration endpoints from the server's own OAuth discovery document and "used the token and registration endpoints from that document without checking where they pointed." A malicious MCP server could point them at internal addresses or at cloud metadata, and the proxy's OAuth registration and token routes for that server — which do not require a LiteLLM key — would issue the requests and return the responses to the caller. Cloud metadata means the instance role's credentials, which are not bounded by the container at all.</p>
+
+  <p>The precondition is narrow and the advisory says so: "An attacker needs an OAuth MCP server on the proxy that relies on discovery and that they operate or have compromised," and "proxies with no OAuth MCP server that uses discovery are not affected." But narrow is not the same as unlikely for anyone following the current advice on connecting third-party tools. The fix validates the endpoints at discovery time and again before each request, blocks private, loopback and metadata addresses, stops following redirects, and pins the connection to the checked address — a list that doubles as a specification for <a href="/operations/safety-and-security/egress-control-for-agents">egress control</a> anywhere a server you do not run gets to name a URL.</p>
+
+  <p>Read it next to the <a href="/deep-dives/mcp/mcp-security-anti-patterns">MCP security anti-patterns</a>: a discovery document is configuration supplied by the party being configured. The same reasoning that makes a tool description untrusted input makes an OAuth discovery endpoint untrusted input, and the proxy was the component that forgot it.</p>
+</section>
+
+<section>
+  <h2>What the embargo decided</h2>
+
+  <p>Two of the advisories carry the same note: the issue was under a two-week embargo, during which the fix shipped only in private registry images such as <code>v1.108.23-lts-enterprise.1</code> and <code>v1.112.1-enterprise.1</code>. That is a defensible way to run coordinated disclosure, and it has a consequence that belongs in a vendor-risk review rather than a security one: for a fortnight, the people running the open-source build of a commercial product were the unpatched population, and they could not have known.</p>
+
+  <p>There is also volume to account for. Five advisories on 18 December follow five more on 16 December, all rated high: a Langfuse pass-through that follows redirects to internal hosts, an SAP service key that lets callers send proxy requests to arbitrary hosts, pass-through endpoints that accept unauthenticated requests when an auth value is a non-boolean such as <code>"true"</code>, stdio MCP servers set to <code>true_passthrough</code> that accept tool calls without authentication, and Responses API requests that reach MCP servers the key was never granted. Ten advisories in three days, and the recurring sentence across them is a request being served that should not have been. One is a bug. Ten is a surface — the pass-through and MCP paths grew faster than the authentication in front of them, which is the predictable shape of an <a href="/concepts/ai-gateways">AI gateway</a> that became an agent platform.</p>
+
+  <p>None of the ten has a CVE. They are repository-level GitHub advisories, which means they reach you through the GitHub Advisory Database and <code>pip-audit</code>, and not through any feed keyed on CVE identifiers. If your dependency scanning is CVE-driven, this batch is invisible to it. Note too that the global database carries unrelated, third-party-filed <code>litellm</code> CVEs dated in the same window and marked unreviewed — do not conflate them with this batch when you write the ticket.</p>
+</section>
+
+<section>
+  <h2>What to do this week</h2>
+
+  <ul>
+    <li><strong>Upgrade to the line you are on, then check the earlier one.</strong> <code>1.108.33</code>, <code>1.112.9</code>, <code>1.113.7</code> or <code>1.114.1</code> covers four. Being on <code>1.108.21</code> or <code>1.111.1</code> covers only <code>GHSA-pr9m-xfj5-j534</code>, so a November patch is not this patch.</li>
+    <li><strong>Rotate on the assumption of exposure, not the evidence of it.</strong> Nothing in these advisories leaves a distinctive log line: the credential-read path returns a normal response. If an affected build was reachable by anyone holding a virtual key, rotate the master key, the salt key, the database URL and every provider credential. The <a href="/operations/safety-and-security/when-the-credential-broker-is-compromised">broker-compromise</a> page is the playbook, and it was written after the October supply-chain incident in the same project.</li>
+    <li><strong>Do not reach for the config workarounds as a substitute.</strong> <code>disable_spend_logs</code> and <code>disable_error_logs</code> mitigate two of these by removing the logging you rely on for <a href="/operations/economics-roi/cost-attribution">cost attribution</a>, and <code>parse_request_body_like_route: false</code> is the opposite of a fix. Use them to buy hours, not quarters.</li>
+    <li><strong>Pin explicit OAuth endpoints for every MCP server.</strong> The advisory's own first workaround. Discovery is a convenience that hands URL selection to the server; set <code>authorization</code>, <code>token</code> and <code>registration</code> yourself and the class of bug is gone whatever the proxy does.</li>
+    <li><strong>Audit your own post-rejection paths.</strong> This is the part that is not about LiteLLM. Whatever sits in front of your agents — a gateway you wrote, a guardrail service, a policy sidecar — find every write, bill, log and outbound fetch that happens on the failure path and ask which of them reads attacker-controlled fields. Three of five lived there.</li>
+    <li><strong>Stop treating the proxy as the blast-radius boundary.</strong> If a compromise of the gateway hands over every provider key, the gateway is the <a href="/concepts/blast-radius">blast radius</a>, not a reduction of it. Per-provider segmentation and short-lived provider credentials are what make this batch a patching exercise instead of an incident.</li>
+  </ul>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+
+  <h3>Which LiteLLM versions are safe?</h3>
+  <p>For the 18 December batch: <code>1.108.33</code>, <code>1.112.9</code>, <code>1.113.7</code> and <code>1.114.1</code>, or anything later on those lines. <code>GHSA-pr9m-xfj5-j534</code> alone was fixed earlier, in <code>1.108.21</code> and <code>1.111.1</code>. The current stable release, <code>1.114.2</code>, is a bug-fix backport rather than an additional security release.</p>
+
+  <h3>Do I need to rotate credentials, or is upgrading enough?</h3>
+  <p>Upgrading closes the holes; it does not undo a read that already happened. Two of the advisories expose the proxy's environment — master key, salt key, database URL, cloud credentials — and one returns a configured provider API key to the caller. Because none of that produces a distinguishable log entry, treat any affected build that was reachable by untrusted key-holders as exposed and rotate.</p>
+
+  <h3>Was a key scoped to one model safe?</h3>
+  <p>No. <code>GHSA-6g5v-v6mm-qqfv</code> names that case explicitly: a key limited to one model could still redirect a provider request and receive the provider API key, because the restriction was applied to a different reading of the request body than the one the handler used.</p>
+
+  <h3>Are these in the CVE feeds?</h3>
+  <p>Not as of 21 December 2026. All five state "No known CVE" and are repository-level GitHub advisories. Scanners that consume the GitHub Advisory Database will see them; a purely CVE-keyed pipeline will not. There are separate, unreviewed third-party <code>litellm</code> CVEs filed around the same dates that are not part of this batch.</p>
+
+  <h3>Does this mean we should not run a gateway?</h3>
+  <p>No — the arguments for a gateway are unchanged, and the alternative is provider keys distributed across every service that calls a model. What changes is the assumption that the gateway bounds a compromise. It concentrates one. Keep the gateway, shrink what it holds: per-provider segmentation, short-lived provider credentials, and no cloud instance role that an SSRF through the proxy would be worth stealing.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/deep-dives/agent-security/two-parsers-one-decision">Two parsers, one decision</a> — the interpretation-conflict class this batch's headline flaw belongs to.</li>
+    <li><a href="/operations/safety-and-security/when-the-credential-broker-is-compromised">When the credential broker is compromised</a> — what to hold and how fast you can replace it.</li>
+    <li><a href="/concepts/ai-gateways">AI gateways</a> — what the component is for, before it became an agent platform.</li>
+    <li><a href="/operations/safety-and-security/denial-of-wallet-and-cost-attacks">Denial of wallet</a> — why a writable ledger is an availability bug.</li>
+    <li><a href="/deep-dives/mcp/mcp-security-anti-patterns">MCP security anti-patterns</a> — discovery documents as untrusted configuration.</li>
+    <li><a href="/blogs/litellm-vs-portkey-vs-kong-vs-agent-router">LiteLLM vs Portkey vs Kong vs Agent Router</a> — the gateway comparison these advisories land in.</li>
+  </ul>
+
+  <h3>Primary sources:</h3>
+  <ul>
+    <li><a href="https://github.com/BerriAI/litellm/security/advisories/GHSA-6g5v-v6mm-qqfv">GHSA-6g5v-v6mm-qqfv</a> — mixed-case form Content-Type, CVSS 9.9, CWE-436.</li>
+    <li><a href="https://github.com/BerriAI/litellm/security/advisories/GHSA-pr9m-xfj5-j534">GHSA-pr9m-xfj5-j534</a> — unauthenticated <code>proxy_admin</code> takeover, CVSS 9.8.</li>
+    <li><a href="https://github.com/BerriAI/litellm/security/advisories/GHSA-w3rf-r5cc-8jcg">GHSA-w3rf-r5cc-8jcg</a> — spend-log query injection and the guardrail sandbox escape, CVSS 8.8.</li>
+    <li><a href="https://github.com/BerriAI/litellm/security/advisories/GHSA-9wxp-g93x-vmcv">GHSA-9wxp-g93x-vmcv</a> — unauthenticated spend written to the ledger, CVSS 8.2.</li>
+    <li><a href="https://github.com/BerriAI/litellm/security/advisories/GHSA-p8hg-wgxh-3m7x">GHSA-p8hg-wgxh-3m7x</a> — SSRF through an MCP server's OAuth discovery document, CVSS 7.5.</li>
+    <li><a href="https://github.com/BerriAI/litellm/releases/tag/v1.114.1">LiteLLM v1.114.1 release notes</a> — the release that carries the batch.</li>
+  </ul>
+</section>

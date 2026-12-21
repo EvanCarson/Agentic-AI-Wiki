@@ -1,0 +1,103 @@
+<section class="phase">
+  <div class="phase-num">S19</div>
+  <div class="week">深入解析 · 智能体安全</div>
+  <h2>2026 年智能体技术栈里的四则公告共享同一个根因、同一个 CWE：检查这个请求的组件，与执行这个请求的组件，把同一串字节变成了不同的值。</h2>
+  <p class="goal">如果你的审批关卡匹配的是 <code class="inline">git push origin main</code>，而你的执行器把 <code class="inline">git "push" origin main</code> 不经审批就跑了，那你拥有的并不是一道审批关卡——而是一次字符串比较，攻击者换个拼法就绕过去了。CWE-436「解释冲突」是以下四者背后那个安静的根因：一则 CVSS 9.9 的 LiteLLM 凭据泄露、一则 Airflow 的跨 DAG 授权绕过、一则 Kong 的鉴权插件绕过，以及一个会执行自己黑名单的智能体沙箱——全部在 2026 年被提交。能杀死这整个类别的那条不变式只有一句话长，而几乎没有哪个智能体技术栈守得住它。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>这个形状，以及它为什么不是「检查到使用之间的时间差」。</h3>
+
+    <p>智能体系统里的每一层策略，都坐在一个它自己并不执行的东西前面。一道护栏检查的是模型服务端将要处理的请求。一道审批关卡匹配的是某个 shell 将要运行的命令。一台网关评估的是某个上游将要服务的路由。在每一种情形里，都有两个组件读了同一份输入，而只有第二个真正动手。</p>
+
+    <p>问题在于它们读得不一样。不是「更晚」——是<em>不一样</em>。这正是它与<a class="xref" href="/zh/deep-dives/agent-security/time-of-check-to-time-of-use">检查到使用之间的时间差</a>的区别，而这个区别值得保持干净：在 TOCTOU 这类缺陷里，世界在检查与动作之间发生了变化，修法是把这一对做成原子的。而这里什么都没变。同一串字节自始至终都在，是那两个读者对它说了什么产生了分歧。把这一对做成原子的在此毫无用处，因为分歧是同步发生的。</p>
+
+<pre class="trace standalone"><span class="c-out">TOCTOU                          INTERPRETATION CONFLICT
+  check(x)  -> allow              parse_A(bytes) -> "harmless"  -> allow
+  [world changes]                 parse_B(bytes) -> "dangerous" -> act
+  act(x)    -> damage             (no gap, no race, no window)</span></pre>
+
+    <p>实际后果是：你无法用「竞态条件」那套思维找到它们，无法用一把锁把它们关上；而一次事故的轨迹看起来会是——一个完全正确的策略决定，紧挨着一个完全未经授权的动作，中间没有任何错误。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>案例一：同一个请求体，被读了两次（LiteLLM，CVSS 9.9）。</h3>
+
+    <p>2026 年 12 月 18 日发布、被归类为 CWE-436 的 <code class="inline">GHSA-6g5v-v6mm-qqfv</code>，是手头能找到的最干净的标本。LiteLLM 代理会把每个请求体读两次：一次在鉴权中，施加某把虚拟密钥在目标模型、API base 等字段上的限制；另一次在真正干活的路由处理器里。而对于一个以大小写混写方式给出的表单内容类型，用公告原话说，「the authentication step read the body as empty, while the route handler read the same body as JSON」。</p>
+
+    <p>于是那把密钥的限制是对着一个空请求体施加的——它们空洞地通过了——随后处理器用上了真正的那些字段。任何持有任意一把有效密钥的人，公告明确把「a key limited to one model」也算在内，都能把一次供应商请求重定向到自选的地址并拿到配置好的供应商 API 密钥，或者读出代理的环境变量：主密钥、数据库 URL、云凭据。</p>
+
+    <p>有两个细节可以推广。第一，修复方式不是更好的校验，而是让鉴权按处理器的方式读请求体——一个读者、一种解释。第二，把配置开关 <code class="inline">general_settings.parse_request_body_like_route</code> 设为 <code class="inline">false</code> 会恢复旧的分裂、并把这个漏洞重新引入——当「统一」是一个开关而不是一条不变式时，就会发生这种事。<a class="xref" href="/zh/blogs/the-401-was-not-the-end-of-the-request">那整批五则公告</a>值得读一读其周边模式；而这一则是其中的解析器缺陷。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>案例二：一个路径段上的两套类型系统（Airflow，CVE-2026-68968）。</h3>
+
+    <p>在 3.3.1 中修复的 Apache Airflow Backfill API，把同一个形状展示在一个框架惯用法里、而不是一个 HTTP 头里。路由把它的路径参数声明为 pydantic 的 <code class="inline">NonNegativeInt</code>。而授权依赖 <code class="inline">requires_access_backfill</code> 用朴素的 <code class="inline">int()</code> 解析同一个原始路径值，并把失败吞掉了。</p>
+
+    <p>pydantic 的宽松转换会接受 <code class="inline">int()</code> 拒绝的写法——<code class="inline">"42.0"</code> 变成 <code class="inline">42</code>。而 FastAPI 解析路由依赖是在端点参数校验<em>之前</em>。于是对这些写法而言，授权依赖压根没能解析出任何一个 backfill，便退回到调用方给出的 <code class="inline">dag_id</code> 并对着它做授权——而处理器照样去服务 backfill 42，那属于别人的 DAG。结果是一次跨 DAG 授权绕过：读取、暂停、取消另一个 DAG 的 backfill，包括把它排队中的运行置为失败。</p>
+
+    <div class="callout">
+      <p>三样配料里有两样是框架贡献的。「依赖先于校验」是 FastAPI 有案可查的行为，宽松的数值转换是 pydantic 有案可查的行为；两者都不是 bug。bug 在于授权路径与处理器路径各自挑了自己的解析器——而框架让这件事变得容易，因为那个依赖写在与路由不同的文件里。修法与 LiteLLM 的那一则相同：一个模块级的 <code class="inline">TypeAdapter(NonNegativeInt)</code>，两边共用，于是「分歧」不再是一种可以表达出来的东西。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>案例三：匹配器看到一个字符串，执行器看到一个列表。</h3>
+
+    <p>上面两例讲的是请求体与路径参数。而智能体特有的那个版本更糟，因为被匹配的那个东西是一条命令，而匹配器就是那道人工审批关卡。</p>
+
+    <p><code class="inline">CVE-2026-73615</code> 出在一个叫 <code class="inline">network-ai</code> 的 npm 智能体运行时里、在 5.15.1 中修复——它并不是什么大产品，要点在于那套机制，而这套机制在任何「以命令字符串为门槛」的框架里都可复现。它的 <code class="inline">SandboxPolicy</code> 评估的是原始的、仅去除首尾空白的命令，引号与重复空白原样保留，并把白名单与审批模式编译成锚定的正则。而它的执行器则是先把命令分词——这会剥掉引号、并把空白折叠——再用得到的 argv 以「不走 shell」的方式 spawn。两种读法，一个字符串：</p>
+
+<pre class="trace standalone"><span class="c-out">approval pattern: 'git push*'
+
+  requiresApproval("git push origin main")    -> true    (human asked)
+  requiresApproval("git "push" origin main")  -> false   (no prompt)
+
+  executor tokenises both to: ["git", "push", "origin", "main"]</span></pre>
+
+    <p>给一个你压根没在里面藏东西的词加上引号，审批提示就消失了。同样这一招，再加上一个双空格，就能从黑名单旁边走过去。请注意公告里关于上一次修复的记载：同一个项目早前的一个 CVE 曾封堵过不带引号的 shell 元字符串联，而它没有对那些匹配器的输入做规范化——所以第二个 bug，正是第一个 bug 的修复拒绝处理这一类别的产物。</p>
+
+    <p>Kong 的 <code class="inline">CVE-2026-125092</code>（公告 KONGSA-20261130，2026 年 11 月 30 日，CVSS 7.0）是同一件事发生在网络层，并且同时出现在 Kong Gateway Enterprise 与 Kong AI Gateway 中。路由器及其按路由作用域的插件评估，是在原始请求目标上做匹配的，包括一个裸 <code class="inline">#</code> 之后的一切，把片段当作路径的一部分。而上游并不这么看。于是一个精心构造的目标会匹配到某条「其插件允许它」的路由，而上游服务的却是另一条受保护的路径——一次完全不需要凭据的鉴权插件绕过。Kong 给出的临时规避措施，恰是这整个类别的题眼：在边缘拒掉请求目标里含有裸 <code class="inline">#</code> 的请求。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>为什么智能体技术栈比当年的 Web 应用更快地滋生这类问题。</h3>
+
+    <p>二十年前，请求走私已经把这一课教给了 Web 基础设施，而智能体技术栈正在重学一遍，有三个结构性原因。</p>
+
+    <ul>
+      <li><strong>每一道控制都是补装到一条它并不拥有的路径上的。</strong> 护栏、网关、策略边车与审批钩子，全都是加在一个本来就能跑的执行器前面的。「加一个读者」是添加一道控制最便宜的方式，而这恰恰就是制造出第二种解释的那一步。一道无法被放进执行器内部的控制，只在志向上是一个<a class="xref" href="/zh/concepts/reference-monitor">引用监视器</a>。</li>
+      <li><strong>被匹配的那些东西是异常敌意的字符串。</strong> shell 命令、URL、文件路径与工具参数，天生就都拥有「同一个意思的多种拼法」——引号、编码、规范化、相对段。对它们中任何一个所做的<a class="xref" href="/zh/concepts/auto-approval-and-allowlists">白名单</a>都是一个解析器，无论你有没有动手写过一个；而<a class="xref" href="/zh/deep-dives/agent-security/granting-network-to-a-command">把网络授予一条命令</a>一文，正是在讲为什么参数级白名单是那个难办的情形。</li>
+      <li><strong>对手就在输入里面。</strong> 一个 Web 应用的攻击者构造的是请求。一个智能体的攻击者影响的是模型读到的文本，然后由模型写出那个请求。任何能左右提示内容的东西，都得以挑选那条命令的拼法——这正是从注入通往绕过的那座桥，也是为什么<a class="xref" href="/zh/deep-dives/agent-security/invisible-characters-in-agent-input">智能体输入中的不可见字符</a>是上一层的同一家族。</li>
+    </ul>
+
+    <p>还有一处报告上的不对称，应当改变你的分诊方式。这四则全都是以 CWE-436 提交的，而修复常常并不在你会去找的地方读起来像安全修复：Airflow 3.3.1 的发布说明只写了「Fix backfill permission checks running against the wrong backfill for some ID formats」，而且压根没点那个 CVE 的名。如果你在依赖项的变更日志里搜「bypass」「auth」这类词，你会把这些统统漏掉。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>那条不变式，以及怎么测你守住了它。</h3>
+
+    <p>不变式是：<strong>有且只有一个组件把字节变成值，而决定与动作都取自这一份结果。</strong>其余一切都只是它的实现：</p>
+
+    <ul>
+      <li><strong>解析一次，传对象。</strong> 最强的形态。策略层收到的是解析好的 argv、解析好的 URL、校验过的整数——而绝不是那个原始字符串、外加一份重读它的许可。如果你护栏的输入类型是 <code class="inline">str</code>，你就有两个解析器。</li>
+      <li><strong>在执行器内部做决定。</strong> 次强，而且对一道命令关卡来说往往是唯一选项：先分词，再对那些 token 做匹配。<code class="inline">network-ai</code> 公告自己推荐的修法，就是让每一项检查都针对 <code class="inline">tokenizeCommand(command).join(' ')</code> 或逐 token 来跑。</li>
+      <li><strong>在边缘做规范化，其余一律拒绝。</strong> 这是你两个组件都改不动时的做法——LiteLLM 有案可查的规避（拒掉非小写的 <code class="inline">Content-Type</code> 媒体类型）与 Kong 的那条（拒掉裸 <code class="inline">#</code>）。这是一道真实的控制，同时也是会腐坏的那一道：它只对你枚举过的那些拼法成立。</li>
+      <li><strong>解析分歧时失效即关闭。</strong> 如果检查方解析不了执行方能解析的东西，那是一次拒绝，不是一次放行。Airflow 的授权依赖吞掉了一个 <code class="inline">ValueError</code> 并继续往下走；<a class="xref" href="/zh/concepts/fail-closed-and-fail-open">失效即关闭</a>本可以把一个 9.9 形状的缺陷变成一个 400。</li>
+    </ul>
+
+    <p>测它是机械活，而且是一次差分测试、不是一次策略测试。把匹配器与执行器自己的解析器拿来，喂给两者同一份变异输入语料——加引号的 token、双倍空白、大小写混写的 HTTP 头、做过百分号编码与点段的路径、<code class="inline">42.0</code> 与 <code class="inline">+42</code> 这类数值写法、裸片段、尾随的点、Unicode 大小写折叠对——然后断言匹配器的裁决与执行器的规范形永不分歧。任何一个让 <code class="inline">policy(raw)</code> 说放行、而 <code class="inline">canonical(raw)</code> 是策略本该拦下之物的输入，都是一条发现，并附上复现用例。</p>
+
+    <p>请在 CI 里针对你真正部署的那些版本去跑，因为这是「一对组件」的性质，任何一个被升级它就会断。同样的纪律也属于<a class="xref" href="/zh/operations/evaluation-and-observability/monitor-integrity">监控器完整性</a>检查，以及<a class="xref" href="/zh/deep-dives/agent-security/policy-as-code-for-agents">策略即代码</a>的评审：一个策略引擎的好坏，至多等于「它眼中的那个动作」与「那个动作本身」之间的一致程度。</p>
+
+    <div class="callout tip">
+      <p>这周就做一次审计，对象是任何为你智能体的危险动作把门的东西。找出你那个策略函数收到的值是什么类型。如果它是一个字符串、一个由原始字节解析出来的 dict，或者一个你会重新解析一遍的 URL——而执行器又把原件再解析了一次——那你就有这一类问题。先把价值最高的那一个修好：把决定挪到执行器自己的解析器背后；然后写上那个差分测试，好让下一次升级没法悄悄把它重新打开。如果你只有做快速版的预算：请断言你的审批关卡对 <code class="inline">cmd</code> 的裁决，等于它对 <code class="inline">shlex.join(shlex.split(cmd))</code> 的裁决，覆盖你全部的命令语料。每一处不相等，都是一次攻击者永远不会看到的审批提示。</p>
+    </div>
+  </div>
+</section>
