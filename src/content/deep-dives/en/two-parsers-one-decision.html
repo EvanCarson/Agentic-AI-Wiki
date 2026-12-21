@@ -1,0 +1,103 @@
+<section class="phase">
+  <div class="phase-num">S19</div>
+  <div class="week">Deep Dive · Agent Security</div>
+  <h2>Four 2026 advisories in the agent stack share one root cause and one CWE: the component that checked the request and the component that performed it turned the same bytes into different values.</h2>
+  <p class="goal">If your approval gate matches <code class="inline">git push origin main</code> and your executor runs <code class="inline">git "push" origin main</code> without one, you do not have an approval gate — you have a string comparison that an attacker spells around. CWE-436, "interpretation conflict," is the quiet root cause behind a LiteLLM credential disclosure at CVSS 9.9, an Airflow cross-DAG authorization bypass, a Kong authentication-plugin bypass and an agent sandbox that executes its own blocklist, all filed in 2026. The invariant that kills the whole class is one sentence long, and almost no agent stack holds it.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The shape, and why it is not time-of-check-to-time-of-use.</h3>
+
+    <p>Every policy layer in an agent system sits in front of something it does not itself execute. A guardrail inspects a request the model server will handle. An approval gate matches a command a shell will run. A gateway evaluates a route an upstream will serve. In each case two components read the same input, and only the second one acts.</p>
+
+    <p>The bug is that they read it differently. Not later — <em>differently</em>. This is the distinction from <a class="xref" href="/deep-dives/agent-security/time-of-check-to-time-of-use">time-of-check-to-time-of-use</a>, which is worth keeping clean: in a TOCTOU bug the world changes between the check and the act, and the fix is to make the pair atomic. Here nothing changes. The same bytes are present the whole time, and the two readers disagree about what they say. Making the pair atomic fixes nothing, because the disagreement is synchronous.</p>
+
+<pre class="trace standalone"><span class="c-out">TOCTOU                          INTERPRETATION CONFLICT
+  check(x)  -> allow              parse_A(bytes) -> "harmless"  -> allow
+  [world changes]                 parse_B(bytes) -> "dangerous" -> act
+  act(x)    -> damage             (no gap, no race, no window)</span></pre>
+
+    <p>The practical consequence: you cannot find these with a race-condition mindset, you cannot close them with a lock, and a trace of the incident shows a policy decision that looks entirely correct next to an action that looks entirely unauthorised, with no error between them.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Case one: the same body, read twice (LiteLLM, CVSS 9.9).</h3>
+
+    <p><code class="inline">GHSA-6g5v-v6mm-qqfv</code>, published 18 December 2026 and classified CWE-436, is the cleanest specimen available. The LiteLLM proxy reads each request body twice: once in authentication, where it enforces a virtual key's restrictions on fields such as the target model and API base, and again in the route handler that does the work. For a form content type written in mixed case, in the advisory's words, "the authentication step read the body as empty, while the route handler read the same body as JSON."</p>
+
+    <p>So the key's restrictions were applied to an empty body — they passed, vacuously — and the handler then used the real fields. Any holder of any valid key, explicitly including "a key limited to one model," could redirect a provider request to an address of their choosing and receive the configured provider API key, or read the proxy's environment variables: master key, database URL, cloud credentials.</p>
+
+    <p>Two details generalise. First, the fix was not better validation; it was making authentication read the body the way the handler does — one reader, one interpretation. Second, the configuration flag <code class="inline">general_settings.parse_request_body_like_route</code> set to <code class="inline">false</code> restores the old split and reintroduces the vulnerability, which is what happens when the unification is a toggle rather than an invariant. The <a class="xref" href="/blogs/the-401-was-not-the-end-of-the-request">full batch of five advisories</a> is worth reading for the surrounding pattern; this one is the parser bug.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Case two: two type systems on one path segment (Airflow, CVE-2026-68968).</h3>
+
+    <p>Apache Airflow's Backfill API, fixed in 3.3.1, shows the same shape in a framework idiom rather than a header. The route declares its path parameter as pydantic's <code class="inline">NonNegativeInt</code>. The authorization dependency, <code class="inline">requires_access_backfill</code>, parsed the same raw path value with plain <code class="inline">int()</code> and swallowed the failure.</p>
+
+    <p>Pydantic's lax coercion accepts spellings that <code class="inline">int()</code> rejects — <code class="inline">"42.0"</code> becomes <code class="inline">42</code>. And FastAPI resolves route dependencies <em>before</em> endpoint parameter validation. So for those spellings the authorization dependency failed to resolve a backfill at all, fell back to the <code class="inline">dag_id</code> supplied by the caller, and authorized against that — while the handler went on to serve backfill 42, belonging to someone else's DAG. The result is a cross-DAG authorization bypass: read, pause and cancel another DAG's backfills, including failing its queued runs.</p>
+
+    <div class="callout">
+      <p>The framework contributed two of the three ingredients. Dependency-before-validation ordering is documented FastAPI behaviour, and lax numeric coercion is documented pydantic behaviour; neither is a bug. The bug is that the authorization path and the handler path each chose their own parser, which a framework makes easy because the dependency is written in a different file from the route. The fix is the same as LiteLLM's: a single module-level <code class="inline">TypeAdapter(NonNegativeInt)</code> used by both, so divergence is no longer expressible.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Case three: the matcher sees a string, the executor sees a list.</h3>
+
+    <p>The two cases above are about request bodies and path parameters. The agent-specific version is worse, because the thing being matched is a command and the matcher is the human approval gate.</p>
+
+    <p><code class="inline">CVE-2026-73615</code>, in an npm agent runtime called <code class="inline">network-ai</code> and fixed in 5.15.1, is not a large product — the point is the mechanism, which is reproducible in any harness that gates on command strings. Its <code class="inline">SandboxPolicy</code> evaluates the raw, trimmed command with quotes and repeated whitespace intact, compiling allowlist and approval patterns into anchored regexes. Its executor instead tokenises the command, which strips quotes and collapses whitespace, and spawns the resulting argv with no shell. Two readings, one string:</p>
+
+<pre class="trace standalone"><span class="c-out">approval pattern: 'git push*'
+
+  requiresApproval("git push origin main")    -> true    (human asked)
+  requiresApproval("git "push" origin main")  -> false   (no prompt)
+
+  executor tokenises both to: ["git", "push", "origin", "main"]</span></pre>
+
+    <p>Quoting a word you were not hiding anything in removes the approval prompt. The same trick, and a double space, walk past the blocklist. Note what the advisory records about the previous fix: an earlier CVE in the same project had blocked unquoted shell-metacharacter chaining, and it did not canonicalise inputs to the matchers — so the second bug was the first bug's fix declining to address the class.</p>
+
+    <p>Kong's <code class="inline">CVE-2026-125092</code> (advisory KONGSA-20261130, 30 November 2026, CVSS 7.0) is the same thing at the network layer and in both Kong Gateway Enterprise and Kong AI Gateway. The router and its route-scoped plugin evaluation match on the raw request target including everything after a raw <code class="inline">#</code>, treating the fragment as part of the path. The upstream does not. A crafted target therefore matches a route whose plugins permit it, while the upstream serves a different, protected path — an authentication-plugin bypass with no credentials at all. Kong's interim workaround is the giveaway for the whole class: reject request targets containing a raw <code class="inline">#</code> at the edge.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Why agent stacks breed this faster than web apps did.</h3>
+
+    <p>Request smuggling taught web infrastructure this lesson twenty years ago, and the agent stack is relearning it for three structural reasons.</p>
+
+    <ul>
+      <li><strong>Every control is retrofitted into a path it does not own.</strong> Guardrails, gateways, policy sidecars and approval hooks were all added in front of an executor that already worked. Adding a reader is the cheapest way to add a control, and it is exactly the move that creates a second interpretation. A control that cannot be placed inside the executor is a <a class="xref" href="/concepts/reference-monitor">reference monitor</a> in ambition only.</li>
+      <li><strong>The things being matched are unusually hostile strings.</strong> Shell commands, URLs, file paths and tool arguments all have multiple spellings of the same meaning by design — quoting, encoding, normalisation, relative segments. An <a class="xref" href="/concepts/auto-approval-and-allowlists">allowlist</a> over any of them is a parser whether you wrote one or not, and <a class="xref" href="/deep-dives/agent-security/granting-network-to-a-command">granting network to a command</a> works through why argument-level allowlists are the hard case.</li>
+      <li><strong>The adversary is inside the input.</strong> A web app's attacker crafts the request. An agent's attacker influences the text the model reads, and the model then writes the request. Anything that controls prompt content gets to choose the spelling of the command — which is the bridge from injection to a bypass, and why <a class="xref" href="/deep-dives/agent-security/invisible-characters-in-agent-input">invisible characters in agent input</a> is the same family one layer up.</li>
+    </ul>
+
+    <p>There is also a reporting asymmetry that should change how you triage. All four were filed under CWE-436, and the fix frequently does not read like a security fix where you would look for it: Airflow 3.3.1's release notes say only "Fix backfill permission checks running against the wrong backfill for some ID formats," and never name the CVE. If you scan your dependencies' changelogs for words like "bypass" and "auth," you will miss these.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>The invariant, and how to test that you hold it.</h3>
+
+    <p>The invariant: <strong>exactly one component turns bytes into values, and both the decision and the action are taken on that one result.</strong> Everything else is an implementation of it:</p>
+
+    <ul>
+      <li><strong>Parse once, pass the object.</strong> The strongest form. The policy layer receives the parsed argv, the resolved URL, the validated integer — never the original string with permission to re-read it. If your guardrail's input type is <code class="inline">str</code>, you have two parsers.</li>
+      <li><strong>Decide inside the executor.</strong> Second strongest, and often the only option for a command gate: tokenise first, then match on the tokens. The <code class="inline">network-ai</code> advisory's own recommended fix is to run every check against <code class="inline">tokenizeCommand(command).join(' ')</code> or per token.</li>
+      <li><strong>Canonicalise at the edge and reject the rest.</strong> What you do when you cannot change either component — LiteLLM's documented workaround (reject non-lowercase <code class="inline">Content-Type</code> media types) and Kong's (reject a raw <code class="inline">#</code>). This is a real control, and it is also the one that rots: it holds only for the spellings you enumerated.</li>
+      <li><strong>Fail closed on a parse disagreement.</strong> If the check cannot parse what the executor can, that is a refusal, not a pass. Airflow's authorization dependency swallowed a <code class="inline">ValueError</code> and continued; <a class="xref" href="/concepts/fail-closed-and-fail-open">fail-closed</a> would have turned a 9.9-shaped bug into a 400.</li>
+    </ul>
+
+    <p>Testing it is mechanical, and it is a differential test rather than a policy test. Take the matcher and the executor's own parser, feed both the same corpus of mutated inputs — quoted tokens, doubled whitespace, mixed-case headers, percent-encoded and dot-segmented paths, numeric spellings like <code class="inline">42.0</code> and <code class="inline">+42</code>, raw fragments, trailing dots, Unicode case-folding pairs — and assert that the matcher's verdict and the executor's canonical form never disagree. Any input where <code class="inline">policy(raw)</code> says allow and <code class="inline">canonical(raw)</code> is something the policy would have blocked is a finding, with a reproduction case attached.</p>
+
+    <p>Run it in CI against the versions you actually deploy, because this is a property of a pair of components and it breaks when either one is upgraded. The same discipline belongs in <a class="xref" href="/operations/evaluation-and-observability/monitor-integrity">monitor integrity</a> checks and in <a class="xref" href="/deep-dives/agent-security/policy-as-code-for-agents">policy-as-code</a> review: a policy engine is only as good as the agreement between its view of an action and the action.</p>
+
+    <div class="callout tip">
+      <p>One audit, this week, on whatever gates your agent's dangerous actions. Find the type of the value your policy function receives. If it is a string, a dict parsed from raw bytes, or a URL you re-parse — and the executor parses the original again — you have the class. Fix the highest-value one by moving the decision behind the executor's own parser, then write the differential test so the next upgrade cannot silently reopen it. If you only have budget for the quick version: assert that your approval gate's verdict for <code class="inline">cmd</code> equals its verdict for <code class="inline">shlex.join(shlex.split(cmd))</code> across your whole command corpus. Every mismatch is a prompt an attacker never sees.</p>
+    </div>
+  </div>
+</section>

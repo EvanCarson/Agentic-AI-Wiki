@@ -1,0 +1,142 @@
+<p class="lede">All four of these self-hosted assistants speak MCP, and that fact tells you nothing useful. The question that decides whether your deployment is multi-tenant or a shared service account wearing per-user logins is who holds the credential the MCP server actually sees — and the answers run from per-user OAuth tokens plus per-user secrets (LibreChat, MIT, nothing paid) to one static header set for the entire instance, in a product whose own documentation says the identity it forwards "is not authentication." Check that before you check anything else.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Versions and licences as of 21 December 2026, read from each project's own repository.</p>
+
+  <table>
+    <thead>
+      <tr><th>Project</th><th>Latest</th><th>Licence</th><th>Shape</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>LibreChat</td><td><code>v0.8.9</code></td><td>MIT, no enterprise tier in the repo</td><td>Multi-user server, per-user everything</td></tr>
+      <tr><td>Open WebUI</td><td><code>v0.14.3</code></td><td>BSD-3 plus a branding clause — not OSI-approved since v0.6.6</td><td>Multi-user server, admin-owned MCP</td></tr>
+      <tr><td>AnythingLLM</td><td><code>v1.21.0</code></td><td>MIT</td><td>Multi-user in Docker only, one shared MCP connection</td></tr>
+      <tr><td>Jan</td><td><code>v0.8.8</code></td><td>Apache-2.0</td><td>Single-user desktop, strictest approval defaults</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/librechat-vs-open-webui-vs-anythingllm-vs-jan/data-credential-model.svg" alt="A four-by-four matrix of LibreChat, Open WebUI, AnythingLLM and Jan against OAuth to the MCP server, per-user token, per-user secret entry and per-call approval." width="900" height="400" loading="lazy" />
+    <figcaption>Four axes, and only the leftmost is what a feature table usually reports.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Why "supports MCP" is the wrong column</h2>
+
+  <p>An MCP server that does anything interesting needs a credential: a Jira token, a Snowflake role, a Google OAuth grant. When an assistant with a thousand employees behind it connects to that server, exactly one of two things is true. Either the server receives a credential belonging to the person who asked, or it receives one credential belonging to the deployment.</p>
+
+  <figure>
+    <img src="/blogs/librechat-vs-open-webui-vs-anythingllm-vs-jan/arch-who-holds-the-token.svg" alt="Top: three employees reach an assistant holding one static header set, and the MCP server sees one principal. Bottom: the same three reach an assistant that resolves each user's own token, and the server sees three principals." width="900" height="400" loading="lazy" />
+    <figcaption>Both deployments have accounts, groups and SSO. Only the lower one has tenants.</figcaption>
+  </figure>
+
+  <p>In the second case every downstream permission check resolves to the same subject, so the assistant's own roles and groups are the only access control in the system — and they are enforced by the component the user is talking to rather than by the system holding the data. That is the <a href="/concepts/confused-deputy">confused deputy</a> in its most ordinary form, and it is not a bug in any of these products. It is a deployment shape, chosen by whoever filled in the config file, and three of the four let you choose it.</p>
+</section>
+
+<section>
+  <h2>LibreChat — the only per-user model across the board</h2>
+
+  <p>LibreChat is the outlier in the useful direction, and all of it is MIT with no enterprise tier anywhere in the repository. Its MCP configuration supports four transports — <code>stdio</code>, <code>sse</code>, <code>streamable-http</code> (alias <code>http</code>) and, uniquely among these four, <code>websocket</code>. More to the point, the documentation states the credential rule plainly: "Connections are per user. Your OAuth tokens and saved credentials are never used for anyone else."</p>
+
+  <p>Three mechanisms carry that. OAuth against an MCP server supports dynamic client registration with PKCE, plus on-behalf-of token exchange and direct OIDC passthrough — so an employee's existing SSO identity can become the token the MCP server sees. For servers that want a plain secret rather than OAuth, <code>customUserVars</code> prompts each user for their own value and substitutes it into the server's <code>headers</code> or stdio <code>env</code> as <code>{{VAR}}</code>. And the design closes the obvious hole: "Servers with <code>customUserVars</code> are automatically excluded from app-level connections, ensuring per-user credentials are always resolved at runtime." You cannot accidentally fall back to a shared connection for a server configured per user.</p>
+
+  <p>Approval is the part most comparisons miss. <code>toolApproval</code> takes <code>deny</code>, <code>ask</code> and <code>allow</code> globs over <code>mcp:&lt;server&gt;:&lt;tool&gt;</code>, so <code>deny: ['mcp:*:delete_*']</code> is one line, and <code>deny</code> wins even in bypass mode. Approval hooks default to <code>onLoadError: fail_closed</code>, which means a run with nobody available to approve is denied rather than waved through — the correct default and a rare one. Agents can be set to ask always, approve always, ask once per chat, or ask once then always approve, and the review panel lets a human edit the arguments before approving rather than only accepting or rejecting them.</p>
+
+  <p>The shared model is still available if you want it: <code>apiKey.source: "admin"</code> with <code>key: ${ENV}</code> gives every user the same credential. The difference is that here it is a decision, not the default.</p>
+</section>
+
+<section>
+  <h2>Open WebUI — per-user tokens, but the server is the admin's</h2>
+
+  <p>Open WebUI connects natively only over Streamable HTTP, and the docs explain why: "Native MCP is Streamable HTTP only, because the backend has to hold connections for many users and sessions." stdio and SSE go through its <code>mcpo</code> OpenAPI proxy — "an SSE endpoint does not work." That support landed in <code>0.6.31</code> (25 September 2025), and the same release shipped OAuth 2.1 dynamic client registration, which is worth stating because the common claim that Open WebUI's OAuth is a static pre-registered client has it backwards: static arrived later, in <code>0.8.11</code> (25 March 2026), and a third mode using a client ID metadata document arrived in <code>0.14.0</code> (7 December 2026). The connector catalogue prefers CIMD, then DCR, then static.</p>
+
+  <p>Two things to get straight, because they are separate axes. The OAuth <em>client</em> is per connection and deployment-wide in every mode — it is never per user. The <em>token</em> is per user in all three OAuth 2.1 modes, plus <code>session</code> and <code>system_oauth</code>: "Each user connects their own account… stores the grant against their account alone." The exception is the <code>bearer</code> auth type, where the docs are blunt — "Bearer sends the same key for everyone." So "we use Open WebUI with OAuth" is a per-user deployment and "we use Open WebUI with a bearer key" is not, and both are two clicks apart in the same UI.</p>
+
+  <p>What Open WebUI does not have is per-user secret entry. <code>Headers</code> is one JSON object per connection, global to the deployment, though it expands per-request placeholders — <code>{{USER_ID}}</code>, <code>{{USER_EMAIL}}</code>, <code>{{USER_GROUPS}}</code>, <code>{{CHAT_ID}}</code>, <code>{{USER_IP}}</code> — so one connection can route per user without holding per-user credentials. That is a useful middle ground and it is not the same security property: the server is trusting a header the assistant asserts.</p>
+
+  <p>Adding MCP servers is admin-only by design, and the stated reason is the best short summary of the threat model anyone has published: an MCP server "runs inside Open WebUI's trust boundary with the connecting user's scope, so a malicious or compromised server could read or exfiltrate data with that user's access." Letting users bring their own servers requires Tether, which its licence restricts to production use with a valid enterprise licence for the right number of seats. Per-call approval exists — <code>ENABLE_TOOL_PERMISSIONS</code>, with full access, ask, and an automatic policy mode — but it defaults to <code>False</code> and is marked experimental.</p>
+
+  <div class="callout">
+    <p>Operational trap worth writing down: Open WebUI encrypts stored OAuth tokens with <code>WEBUI_SECRET_KEY</code>. Rotate or regenerate that key and every user's MCP grant becomes unreadable. Treat it as persistent state, not as a secret you cycle on a schedule.</p>
+  </div>
+</section>
+
+<section>
+  <h2>AnythingLLM — one connection for the whole instance</h2>
+
+  <p>AnythingLLM is MIT, has no enterprise gate in the repository, supports all three transports, and answers the credential question in a way its own documentation states more clearly than any critic would: "By default, every MCP server in AnythingLLM runs as one shared connection for the whole instance. Every user and every workspace calls your MCP server with the same static <code>headers</code> from the config file, so the server has no idea who is on the other end."</p>
+
+  <p>There is no OAuth to an MCP server at all — not a static client, not DCR, nothing. All MCP configuration lives in one file, <code>plugins/anythingllm_mcp_servers.json</code>, with static <code>headers</code> and <code>env</code> per server. The per-user mechanism on offer is identity <em>forwarding</em>: <code>anythingllm.forwardIdentity</code> sends <code>X-AnythingLLM-User-Id</code>, <code>-Username</code>, <code>-User-Role</code>, <code>-Workspace-Id</code> and <code>-Workspace-Slug</code> along with the call. The docs label it correctly: "This is identity forwarding, not authentication. Your MCP server trusts whatever identity AnythingLLM sends." Read that beside another sentence from the same docs — "anyone holding an AnythingLLM API key can act as any user" — and the forwarded identity is an audit hint, not an authorization input.</p>
+
+  <p>There is also no approval step before an MCP tool runs. The admin permission <code>agentSkills.manage</code> gates <em>configuring</em> MCP servers, but invocation is ungated and the servers are global: "MCP servers are shared across all workspaces. Every workspace sees the same MCP servers." Any user who can address the agent in any workspace reaches every enabled tool.</p>
+
+  <p>Two more deployment facts that catch people. Multi-user exists in Docker only — the desktop build has no users at all — and the switch is one-way: "Once in multi-user mode, you cannot revert back to single-user mode." And SSO is not OIDC or SAML but a token hand-off at <code>/sso/simple?token=…</code> minted through the developer API. None of this makes AnythingLLM a bad product; it makes it a single-trust-domain product. Deploy it for one team that already shares the downstream credentials and it is a reasonable fit. Deploy it company-wide in front of a Jira or a warehouse and you have built a bypass for that system's own permissions.</p>
+</section>
+
+<section>
+  <h2>Jan — single user, and the approval model everyone else should copy</h2>
+
+  <p>Jan is Apache-2.0, a single-user Tauri desktop app with no accounts and no SSO, so the per-user credential question does not arise. It is in this comparison for a different reason: it has the strictest approval defaults of the four. MCP arrived in <code>v0.6.3</code> (26 June 2025). OAuth is dynamic client registration with PKCE against a loopback redirect, with tokens in <code>mcp_oauth.json</code> at owner-only permissions and automatic refresh — and a precedence rule worth copying: "If you set an <code>Authorization</code> header on a server yourself, that credential is used as-is: OAuth is never attempted."</p>
+
+  <p>The approvals are the headline. Every tool call is approved individually, inline in the chat, "showing the exact arguments the model wants to pass before you accept or deny." A blanket grant has a deliberately short life — "Allow in thread lasts until you close Jan; only Always allow is saved" — and every saved permission is listed under Settings with a revoke. That is what a per-call <a href="/playbooks/agent-ux-and-human-interaction/approval-and-confirmation-ux">approval surface</a> should look like, and the contrast with a server-side deployment where the equivalent switch defaults to off is the useful lesson here.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Pick</th><th>Because</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Company-wide, MCP servers holding per-person data</td><td>LibreChat</td><td>The only one with per-user OAuth, per-user secrets and per-call approval together, all free</td></tr>
+      <tr><td>Company-wide, admin-curated MCP servers, strong SSO needs</td><td>Open WebUI</td><td>Per-user OAuth tokens plus OIDC, SAML, LDAP and SCIM in the free build; accept that servers are admin-owned</td></tr>
+      <tr><td>One team that already shares the downstream credentials</td><td>AnythingLLM</td><td>Simplest operation, and the shared-connection model matches the actual trust domain</td></tr>
+      <tr><td>Individual use, or evaluating MCP servers before you trust them</td><td>Jan</td><td>Per-call approval with visible arguments is the best way to watch what a server actually asks for</td></tr>
+    </tbody>
+  </table>
+
+  <p>Whichever you deploy, there is a test that takes ten minutes and settles the question this post is about. Sign in as two different employees with deliberately different downstream access, ask each to retrieve something only one of them is entitled to, and look at what comes back. If both get it, your per-user controls stop at the assistant, and the <a href="/operations/agentops/rolling-out-one-assistant-to-everyone">operational consequences</a> — audit, rate limits, access reviews, deprovisioning — all follow from that one fact.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+
+  <h3>Which of these supports per-user OAuth to an MCP server?</h3>
+  <p>LibreChat and Open WebUI both issue per-user tokens, and Jan does too within its single-user model. AnythingLLM has no OAuth path to an MCP server at all; its MCP servers use static headers from one global config file. Note that in Open WebUI the OAuth client is deployment-wide in every mode — it is the token, not the client, that is per user.</p>
+
+  <h3>Is Open WebUI's MCP OAuth a static client?</h3>
+  <p>Not by default and not originally. Dynamic client registration shipped with MCP support in <code>0.6.31</code>; the static client option was added later in <code>0.8.11</code> for servers that cannot do DCR; and a client ID metadata document mode arrived in <code>0.14.0</code>. The catalogue prefers CIMD, then DCR, then static.</p>
+
+  <h3>Can users add their own MCP servers?</h3>
+  <p>In LibreChat, yes, subject to role permissions and per-resource ACLs. In Open WebUI, adding servers is admin-only by design; user-supplied servers require Tether, which needs an enterprise licence for production. In AnythingLLM, configuring servers requires an admin-tier permission and the result is global to every workspace. Jan is single-user, so its user is its admin.</p>
+
+  <h3>Is Open WebUI open source?</h3>
+  <p>Its licence is BSD-3-Clause plus a fourth clause restricting branding changes, which is not OSI-approved. Code at <code>v0.6.5</code> and earlier remains plain BSD-3. Altering branding is permitted below fifty end users in a rolling thirty days, or with an enterprise licence. Multi-user itself is not paid; Tether and the terminal features are.</p>
+
+  <h3>Does any of them stop a malicious MCP server?</h3>
+  <p>None of them can, and Open WebUI's docs say so most directly: a server runs inside the assistant's trust boundary with the connecting user's scope. Per-call approval with visible arguments — Jan's default, LibreChat's configurable globs — reduces what one can do unobserved. It does not contain one. Vet servers before connecting them.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/operations/agentops/rolling-out-one-assistant-to-everyone">Rolling out one assistant to everyone</a> — what a shared credential does to audit, rate limits and deprovisioning.</li>
+    <li><a href="/concepts/confused-deputy">The confused deputy</a> — the shape of the shared-credential failure.</li>
+    <li><a href="/deep-dives/mcp/mcp-enterprise-managed-authorization">MCP enterprise managed authorization</a> — where this is heading as a protocol matter.</li>
+    <li><a href="/deep-dives/agent-security/vetting-a-third-party-skill">Vetting a third-party skill</a> — the review these hosts cannot do for you.</li>
+    <li><a href="/playbooks/agent-ux-and-human-interaction/approval-and-confirmation-ux">Approval and confirmation UX</a> — what Jan's inline panel gets right.</li>
+  </ul>
+
+  <h3>Project sources:</h3>
+  <ul>
+    <li><a href="https://github.com/danny-avila/LibreChat">LibreChat</a> — <code>librechat.yaml</code> MCP server schema and access-control docs.</li>
+    <li><a href="https://github.com/open-webui/open-webui">Open WebUI</a> — <code>CHANGELOG.md</code>, <code>LICENSE</code>, <code>LICENSE_HISTORY</code> and the MCP tool docs.</li>
+    <li><a href="https://github.com/Mintplex-Labs/anything-llm">AnythingLLM</a> — MCP compatibility and identity-forwarding docs.</li>
+    <li><a href="https://github.com/menloresearch/jan">Jan</a> — desktop MCP docs and <code>src-tauri/src/core/mcp/oauth.rs</code>.</li>
+  </ul>
+</section>
