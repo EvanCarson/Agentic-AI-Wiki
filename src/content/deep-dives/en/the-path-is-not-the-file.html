@@ -1,0 +1,105 @@
+<section class="phase">
+  <div class="phase-num">K18</div>
+  <div class="week">Deep Dive · Tool &amp; Capability Design</div>
+  <h2>A path parameter validated by string comparison is not a scope, because the string your check compared and the file your syscall opened are two different objects.</h2>
+  <p class="goal">Five of the advisories fixed in the MCP reference servers on 5 December 2026 are the same bug wearing five costumes: a read-only directory bypassed on a case-insensitive mount, an allowed directory with a non-UTF-8 name resolving to a sibling symlink, a read-only bypass through an intermediate symlink, a Unicode-normalisation race that creates directories where none were permitted, and an error message that reveals what lies outside. None is a traversal bug in the <code class="inline">../</code> sense. Every one is the gap between a name and an inode — and the only control that closes that gap is holding a file descriptor, not comparing a prefix.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Three objects, one word.</h3>
+
+    <p>When a tool schema declares <code class="inline">path: string</code>, at least three distinct things end up wearing that label during one call.</p>
+
+    <p>There is <strong>the name</strong> — the bytes the caller supplied. There is <strong>the resolution</strong> — what those bytes mean after the kernel walks mount points, symlinks and relative components, which is a fact about the filesystem at one instant. And there is <strong>the object</strong> — the inode your <code class="inline">open</code> actually attached to, identified by device and inode number, which is the only one of the three that your subsequent reads and writes touch.</p>
+
+    <p>Validation code almost always operates on the first, occasionally on the second, and essentially never on the third. That is the whole defect class. A prefix check on a normalised string is an assertion about a name; the write lands on an object; and nothing in between guarantees the two correspond.</p>
+
+<pre class="trace standalone"><span class="c-out">what the check sees     "/work/repo/notes.md"        (a string)
+what resolve() returns  "/work/repo/notes.md"        (a snapshot, already stale)
+what open() attaches    dev=0xfd01 ino=918273        (the only one that is written to)</span></pre>
+
+    <p>This is adjacent to, but distinct from, <a class="xref" href="/deep-dives/agent-security/time-of-check-to-time-of-use">time-of-check-to-time-of-use</a>. Some members of this family are genuine races — the normalisation-twin advisory below is one. Most are not: the name and the object simply never agreed, at any instant, and no amount of atomicity would have helped.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The five filesystem advisories, read as one.</h3>
+
+    <p>The filesystem server in the v2.7.0 batch carries five advisories. Lined up, they enumerate the ways a name can fail to designate the file you meant.</p>
+
+    <p><code class="inline">GHSA-74fx-4rhc-wgcp</code> (high) is a read-only directory bypass on case-insensitive Linux mounts. The check compared bytes; the filesystem compared case-folded names; so a path the check read as outside the read-only set designated a file inside it. Linux is usually case-sensitive, which is exactly why the assumption is load-bearing and unexamined: ext4 and f2fs support case-insensitive directories, and a CIFS or FUSE mount can behave that way wherever it is mounted.</p>
+
+    <p><code class="inline">GHSA-v9mf-5f74-gfqh</code> is the encoding version: an allowed directory whose name is not valid UTF-8 resolves to a sibling symlink. Path names on Linux are byte strings, not text. Any layer that decodes them to a language-level string — with replacement characters for invalid sequences, as most decoders do by default — has performed a lossy transformation and is now comparing a different thing than the kernel will.</p>
+
+    <p><code class="inline">GHSA-wvx6-97c6-mr3g</code> bypasses the read-only rule through <code class="inline">move</code> and an intermediate symlink. The destination's final component was fine; a component in the middle was not. Checking the leaf is not checking the path.</p>
+
+    <p><code class="inline">GHSA-xchx-7969-4mm4</code> is the genuine race: a symlink whose name is an NFC twin of a permitted name, swapped at the right moment, lets directories be created inside a read-only directory. Here two names that compare unequal as byte strings designate the same entry to a normalisation-insensitive filesystem — and the window is as long as the gap between your check and your <code class="inline">mkdir</code>.</p>
+
+    <p>And <code class="inline">GHSA-6ffx-f875-85xq</code> (low) is the one teams dismiss: symlink errors leak the existence and location of files outside the sandbox. A refusal that explains itself precisely is an oracle. The caller cannot read <code class="inline">/etc/shadow</code>, but can learn whether it is there, which is the first half of a lot of attacks.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Name equality is not file equality, in both directions.</h3>
+
+    <p>Most engineers hold a one-directional version of this rule: different names can be the same file. The second direction matters just as much: identical-looking names can be different files, and your comparison can be wrong either way.</p>
+
+    <p>Case folding is the familiar collapse. Unicode normalisation is the one that catches people, because the two spellings are visually identical and compare unequal as bytes — and which spelling the filesystem stores is a property of the filesystem, not of your code. Hard links break the mental model differently: there is no "link" to refuse to follow, because every name for an inode is equally the file's real name. Bind mounts and <code class="inline">/proc/self/fd</code> magic links produce paths that resolve outside any prefix you were reasoning about. On Windows the set widens again — case-insensitivity, 8.3 short names, alternate data streams, device namespaces.</p>
+
+<pre class="trace standalone"><span class="c-out"># two spellings, visually identical, unequal as bytes
+NFC:  "caf\u00e9.md"    ->  63 61 66 c3 a9 2e 6d 64
+NFD:  "cafe\u0301.md"   ->  63 61 66 65 cc 81 2e 6d 64
+# a normalisation-insensitive filesystem treats both as one entry;
+# your prefix check treats them as two. one of you is wrong about the file.</span></pre>
+
+    <p>The conclusion is not "normalise harder." Normalisation is a comparison operation defined on text, and the kernel is not comparing text. Any scheme that decides authorisation by transforming names and comparing the results is choosing to disagree with the filesystem about identity; the disagreement is the vulnerability, and more transformations widen it.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The root can move, too.</h3>
+
+    <p>Everything above assumes a fixed allowed root. The git half of the same release demonstrates that the root is an object with the same problem. <code class="inline">GHSA-f3r7-67gq-3pp6</code>: the repository root can be retargeted through a symlink. <code class="inline">GHSA-jc92-w368-24f3</code>: a fake git directory inside a clone can set the root to any path. <code class="inline">GHSA-v8h9-x96f-6g9w</code>: checkout writes outside the repository via <code class="inline">.git</code> symlinks. <code class="inline">GHSA-m7x8-g56j-mf4q</code>: a hard-linked reflog escapes repository confinement. <code class="inline">GHSA-c3ph-h254-3cg4</code>: a hooks symlink <em>exemption</em> lets merge write outside the repository.</p>
+
+    <p>Two of those deserve emphasis. The hard-linked reflog is the case where symlink-centric defences have nothing to grab — <code class="inline">O_NOFOLLOW</code> does not fire, <code class="inline">lstat</code> reports a regular file, and the escape happened at link-creation time. And the hooks exemption is the structural lesson: a symlink policy with a carve-out in it is a symlink policy with a hole in it, and the carve-out is always there for a legitimate-sounding reason. If you find yourself writing "except under <code class="inline">.git/hooks</code>," you have found the next advisory.</p>
+
+    <p>The general statement: if the boundary is expressed as a path, then whatever can rewrite that path can rewrite the boundary. A root held as a directory file descriptor cannot be retargeted by anything the repository does afterwards, because it is no longer a name.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Resolve once, hold the descriptor, never re-resolve.</h3>
+
+    <p>The invariant is one sentence: <strong>every operation in a scoped tool is performed relative to a descriptor obtained once, under constraints the kernel enforced during resolution.</strong> Everything else is commentary.</p>
+
+    <p>On Linux the direct implementation is <code class="inline">openat2(2)</code>, available since 5.6, with <code class="inline">RESOLVE_BENEATH</code> so resolution cannot escape the supplied directory descriptor, <code class="inline">RESOLVE_NO_SYMLINKS</code> or at minimum <code class="inline">RESOLVE_NO_MAGICLINKS</code>, and <code class="inline">RESOLVE_NO_XDEV</code> to refuse mount-point crossings. The kernel performs the check during the walk, which is what makes it immune to both the normalisation question and the race: there is no window, because there is no second resolution.</p>
+
+<pre class="trace standalone"><span class="c-out">root_fd = open("/work/repo", O_PATH | O_DIRECTORY | O_CLOEXEC)
+
+# every later operation is relative to root_fd, never to a string
+fd = openat2(root_fd, rel, {flags, mode,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV})
+
+# identity, if you must assert it, is dev+ino -- not a prefix
+fstat(fd) -> st_dev, st_ino, st_nlink      # st_nlink &gt; 1 means other names exist</span></pre>
+
+    <p>Where <code class="inline">openat2</code> is unavailable — macOS, Windows, older kernels — the honest position is that path-based confinement cannot be made correct in userspace, and the boundary has to move below your code. Landlock (Linux 5.13 and later) constrains the process rather than the call. A mount namespace with only the intended tree visible makes "outside" unnameable. A container or microVM does the same at a coarser grain; <a class="xref" href="/deep-dives/agent-security/sandbox-and-isolation-patterns">the isolation tiers</a> are chosen by blast radius. All three share the property that they keep working when your validator is wrong, which validators periodically are.</p>
+
+    <p>Two supporting habits. Compare <code class="inline">st_dev</code> and <code class="inline">st_ino</code> rather than strings whenever you need to assert that two references are the same file. And make refusals uninformative: one error for "not permitted," never one that distinguishes "does not exist" from "exists but is outside," which is what the low-severity advisory above was about.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What this means for the schema and the tests.</h3>
+
+    <p>Design the parameter so the dangerous input cannot be expressed. A tool that accepts an absolute path has granted the filesystem and is now trying to take most of it back; a tool that accepts a path relative to a server-pinned root has granted a subtree, and the difference is visible in the <a class="xref" href="/deep-dives/tool-capability-design/tool-schemas-and-contracts">schema</a> rather than buried in the implementation. Better still, hand out opaque handles for anything long-lived, so the model never carries a name it could be persuaded to alter.</p>
+
+    <p>Then write the tests that correspond to the advisories, because unit tests written from the happy path never produce these inputs. A scoped-filesystem test suite should include: a symlink in a non-final component; a hard link to a file outside the root; a directory whose name is invalid UTF-8; an NFC/NFD pair; a case-folded duplicate on a case-insensitive mount, skipped with a clear message where the platform cannot create one; a bind mount or nested mount point inside the root; and an assertion that the refusal message for a file outside the root is byte-identical to the one for a file that does not exist.</p>
+
+    <p>Record the resolved identity, not the requested name, in the trace. An incident review that has <code class="inline">dev</code> and <code class="inline">ino</code> per operation can answer what was touched; one that has the strings the model emitted can only answer what was asked for. That difference is the entire forensic value of the log.</p>
+
+    <div class="callout tip">
+      <p><strong>The one-hour version.</strong> Find the function in your tool server that decides whether a path is allowed. If it ends in a string comparison — <code class="inline">startswith</code>, <code class="inline">commonpath</code>, a normalised prefix — you have a name check, not a scope, and the five advisories above are your test cases. Replace it with a held root descriptor and <code class="inline">openat2</code> where the platform allows, and put the process inside a namespace or sandbox where it does not. Then add the hard-link test, because it is the one case that survives every symlink fix and the one most teams have never written.</p>
+    </div>
+  </div>
+</section>
