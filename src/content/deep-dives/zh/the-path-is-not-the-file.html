@@ -1,0 +1,105 @@
+<section class="phase">
+  <div class="phase-num">K18</div>
+  <div class="week">深入解析 · 工具与能力设计</div>
+  <h2>一个靠字符串比对来校验的路径参数，并不是一个作用域——因为你的检查所比对的那个字符串，与你的系统调用所打开的那个文件，是两个不同的对象。</h2>
+  <p class="goal">2026 年 12 月 5 日在 MCP 参考服务器里被修掉的公告中，有五则是同一个 bug 穿了五套戏服：一个在大小写不敏感挂载点上被绕开的只读目录、一个名字非 UTF-8 的许可目录解析到了同级符号链接、一次经由中间符号链接的只读绕过、一场在不该允许的位置建出目录的 Unicode 规范化竞态，以及一条把外面有什么抖出来的错误信息。没有一则是 <code class="inline">../</code> 意义上的穿越漏洞。每一则都是「名字」与「inode」之间的那道缝隙——而唯一能合上这道缝的控制，是握住一个文件描述符，不是去比对一个前缀。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>一个词，三个对象。</h3>
+
+    <p>当一份工具 schema 声明 <code class="inline">path: string</code> 时，在一次调用的过程中，至少有三样截然不同的东西最终会挂着这个标签。</p>
+
+    <p>有<strong>名字</strong>——调用方递过来的那串字节。有<strong>解析结果</strong>——那串字节在内核走完挂载点、符号链接与相对分量之后所指的东西，这是关于某一瞬间的文件系统的一个事实。还有<strong>对象</strong>——你的 <code class="inline">open</code> 实际挂上的那个 inode，由设备号与 inode 号标识，而三者之中，只有它才是你后续的读与写真正触碰到的。</p>
+
+    <p>校验代码几乎总是在第一样上做文章，偶尔在第二样上，而基本从不在第三样上。这就是整个缺陷类的根。对一个规范化过的字符串做前缀检查，是一项关于「名字」的断言；而那次写落在的是「对象」；两者之间没有任何东西保证它们彼此对应。</p>
+
+<pre class="trace standalone"><span class="c-out">what the check sees     "/work/repo/notes.md"        (a string)
+what resolve() returns  "/work/repo/notes.md"        (a snapshot, already stale)
+what open() attaches    dev=0xfd01 ino=918273        (the only one that is written to)</span></pre>
+
+    <p>这与<a class="xref" href="/zh/deep-dives/agent-security/time-of-check-to-time-of-use">检查时刻到使用时刻</a>相邻，但并不相同。这一族里有些成员确实是竞态——下文那则规范化孪生名的公告就是其一。多数不是：名字与对象在任何一个瞬间都压根没有一致过，再多的原子性也救不了。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>把那五则文件系统公告当成一则来读。</h3>
+
+    <p>v2.7.0 这一批里的 filesystem 服务器带着五则公告。把它们并排放好，它们列举的就是「一个名字可以用哪些方式，没能指到你心里那个文件」。</p>
+
+    <p><code class="inline">GHSA-74fx-4rhc-wgcp</code>（高危）是在大小写不敏感的 Linux 挂载点上绕开只读目录。检查比的是字节，文件系统比的是大小写折叠后的名字；于是一条被检查读作「在只读集合之外」的路径，指到的是集合里面的一个文件。Linux 通常是大小写敏感的——这恰恰正是这项假设既承重又无人审视的原因：ext4 与 f2fs 支持大小写不敏感的目录，而一个 CIFS 或 FUSE 挂载点在它被挂载的任何地方都可能这么表现。</p>
+
+    <p><code class="inline">GHSA-v9mf-5f74-gfqh</code> 是编码版本：一个名字不是合法 UTF-8 的许可目录，解析到了同级的符号链接。Linux 上的路径名是字节串，不是文本。任何一层把它们解码成语言级字符串的代码——按多数解码器的默认行为，非法序列会被换成替换字符——都已经做了一次有损变换，而它此刻比对的东西，与内核将要比对的那个，已经不是一回事。</p>
+
+    <p><code class="inline">GHSA-wvx6-97c6-mr3g</code> 经由 <code class="inline">move</code> 与一个中间符号链接绕开了只读规则。目的地的最后一个分量没问题，中间某个分量有问题。检查叶子不等于检查路径。</p>
+
+    <p><code class="inline">GHSA-xchx-7969-4mm4</code> 是货真价实的竞态：一个名字是某个许可名字的 NFC 孪生体的符号链接，在恰当时机被换掉，就能让目录被建进一个只读目录里。在这里，两个作为字节串比对不相等的名字，对一个规范化不敏感的文件系统而言指的是同一个条目——而窗口的长度，就是你的检查与你的 <code class="inline">mkdir</code> 之间那段距离。</p>
+
+    <p>至于 <code class="inline">GHSA-6ffx-f875-85xq</code>（低危），正是团队们会挥手略过的那一则：符号链接的错误信息泄露了沙箱之外文件的存在与位置。一条把自己解释得很精确的拒绝，就是一台预言机。调用方读不了 <code class="inline">/etc/shadow</code>，却能得知它在不在那儿——而这是相当多攻击的上半场。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>名字相等不等于文件相同，而且是双向的。</h3>
+
+    <p>多数工程师手里拿的是这条规则的单向版本：不同的名字可以是同一个文件。另一个方向同样要紧：看起来一模一样的名字可以是不同的文件，而你的比对在两个方向上都可能出错。</p>
+
+    <p>大小写折叠是那种熟悉的「坍缩」。Unicode 规范化才是把人绊倒的那一个，因为两种拼法在视觉上完全相同、作为字节却不相等——而文件系统存的是哪一种拼法，是文件系统的属性，不是你代码的属性。硬链接打破心智模型的方式又不一样：压根没有哪个「链接」可供你拒绝跟随，因为一个 inode 的每一个名字，都同等地是这个文件的真名。绑定挂载与 <code class="inline">/proc/self/fd</code> 的 magic link 会造出解析到你所推理的任何前缀之外的路径。到了 Windows，这个集合又宽了一圈——大小写不敏感、8.3 短名、备用数据流、设备命名空间。</p>
+
+<pre class="trace standalone"><span class="c-out"># two spellings, visually identical, unequal as bytes
+NFC:  "caf\u00e9.md"    ->  63 61 66 c3 a9 2e 6d 64
+NFD:  "cafe\u0301.md"   ->  63 61 66 65 cc 81 2e 6d 64
+# a normalisation-insensitive filesystem treats both as one entry;
+# your prefix check treats them as two. one of you is wrong about the file.</span></pre>
+
+    <p>结论不是「再用力规范化一点」。规范化是一项定义在文本之上的比对操作，而内核比对的不是文本。任何一套「靠变换名字再比对结果来决定授权」的方案，都是在选择就「身份」这件事与文件系统产生分歧；分歧本身就是那个漏洞，而变换做得越多，分歧就越宽。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>那个根，自己也会挪。</h3>
+
+    <p>上面所有内容都假定有一个固定的许可根目录。同一次发布里 git 那一半证明了：根目录也是一个带着同样毛病的对象。<code class="inline">GHSA-f3r7-67gq-3pp6</code>：仓库根可以经由一个符号链接被改指。<code class="inline">GHSA-jc92-w368-24f3</code>：克隆内部一个伪造的 git 目录可以把根设成任意路径。<code class="inline">GHSA-v8h9-x96f-6g9w</code>：checkout 经由 <code class="inline">.git</code> 符号链接往仓库外面写。<code class="inline">GHSA-m7x8-g56j-mf4q</code>：一份硬链接过来的 reflog 逃出了仓库的圈禁。<code class="inline">GHSA-c3ph-h254-3cg4</code>：一项针对 hooks 符号链接的<em>豁免</em>，让 merge 往仓库外面写。</p>
+
+    <p>其中两则值得着重讲。硬链接 reflog 那一则，是以符号链接为中心的防御压根无处下手的情形——<code class="inline">O_NOFOLLOW</code> 不会触发，<code class="inline">lstat</code> 报的是一个普通文件，而那次逃逸发生在创建链接的时刻。至于 hooks 豁免那一则，则是结构性的那课：一项带着例外条款的符号链接策略，就是一项带着洞的符号链接策略，而那条例外总是以某个听上去很正当的理由存在着。一旦你发现自己正在写「<code class="inline">.git/hooks</code> 底下除外」，你就已经找到了下一则公告。</p>
+
+    <p>一般性的表述是：如果边界是用一条路径表达的，那么任何能改写那条路径的东西，都能改写那道边界。而一个以目录文件描述符形式被握住的根，此后无论仓库做什么都改指不了它——因为它已经不再是一个名字。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>解析一次、握住描述符、绝不重新解析。</h3>
+
+    <p>这条不变式只有一句话：<strong>一件带作用域的工具里的每一次操作，都相对于一个「只取得一次、且在解析过程中由内核施加了约束」的描述符来执行。</strong>其余都是注脚。</p>
+
+    <p>在 Linux 上，直接的实现是自 5.6 起可用的 <code class="inline">openat2(2)</code>：配 <code class="inline">RESOLVE_BENEATH</code> 让解析无法逃出你传入的那个目录描述符，配 <code class="inline">RESOLVE_NO_SYMLINKS</code>、至少也要配 <code class="inline">RESOLVE_NO_MAGICLINKS</code>，再配 <code class="inline">RESOLVE_NO_XDEV</code> 拒绝跨越挂载点。检查是内核在走路径的过程中完成的——这正是它对规范化问题与竞态同时免疫的原因：没有窗口，因为压根没有第二次解析。</p>
+
+<pre class="trace standalone"><span class="c-out">root_fd = open("/work/repo", O_PATH | O_DIRECTORY | O_CLOEXEC)
+
+# every later operation is relative to root_fd, never to a string
+fd = openat2(root_fd, rel, {flags, mode,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV})
+
+# identity, if you must assert it, is dev+ino -- not a prefix
+fstat(fd) -> st_dev, st_ino, st_nlink      # st_nlink &gt; 1 means other names exist</span></pre>
+
+    <p>在 <code class="inline">openat2</code> 不可用的地方——macOS、Windows、更老的内核——诚实的立场是：基于路径的圈禁在用户态里做不正确，边界必须挪到你的代码底下去。Landlock（Linux 5.13 及以后）约束的是进程、而不是那一次调用。一个只让预期的那棵树可见的挂载命名空间，会让「外面」压根无从命名。容器或 microVM 以更粗的粒度做同一件事；<a class="xref" href="/zh/deep-dives/agent-security/sandbox-and-isolation-patterns">那几档隔离</a>是按爆炸半径来选的。这三者共有一项性质：当你的校验器出错时它们照常工作——而校验器是会周期性出错的。</p>
+
+    <p>另有两项配套习惯。每当你需要断言两个引用指的是同一个文件时，请去比 <code class="inline">st_dev</code> 与 <code class="inline">st_ino</code>，别去比字符串。以及，让拒绝变得毫无信息量：对「不允许」只给一种错误，绝不给一种能把「不存在」与「存在但在外面」区分开的——上文那则低危公告说的正是这件事。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>这对 schema 与测试意味着什么。</h3>
+
+    <p>请把参数设计成「那种危险的输入压根表达不出来」。一件接受绝对路径的工具，是先把整个文件系统授了出去、然后才试着把其中大部分收回来；而一件接受「相对于服务端钉死的根」的路径的工具，授出去的是一棵子树——这个区别写在 <a class="xref" href="/zh/deep-dives/tool-capability-design/tool-schemas-and-contracts">schema</a> 里是看得见的，埋在实现里则不然。更好的做法是：对任何长期存在的东西，发放不透明句柄，这样模型手里就从不拿着一个它可能被说服去改动的名字。</p>
+
+    <p>然后去写那些与公告一一对应的测试，因为从顺风路径写出来的单元测试，永远造不出这些输入。一套带作用域的文件系统测试应当包含：一个落在非末尾分量上的符号链接；一个指向根之外文件的硬链接；一个名字不是合法 UTF-8 的目录；一对 NFC/NFD 名字；一个在大小写不敏感挂载点上的折叠重名（在平台造不出来时带着清楚的说明跳过）；一个位于根内部的绑定挂载或嵌套挂载点；以及一条断言——对根之外文件的拒绝信息，必须与对一个压根不存在的文件的拒绝信息逐字节相同。</p>
+
+    <p>请把解析出来的身份、而不是被请求的名字，记进链路记录里。一次手上有每次操作的 <code class="inline">dev</code> 与 <code class="inline">ino</code> 的事故复盘，能回答「被碰过的是什么」；而一次手上只有模型吐出来的那些字符串的复盘，只能回答「被请求的是什么」。这个差别，就是那份日志全部的取证价值。</p>
+
+    <div class="callout tip">
+      <p><strong>一小时版本。</strong>找到你的工具服务器里那个「判定一条路径是否被允许」的函数。如果它以一次字符串比对收尾——<code class="inline">startswith</code>、<code class="inline">commonpath</code>、一个规范化过的前缀——那你手上的是一次名字检查，不是一个作用域，而上面那五则公告就是你的测试用例。在平台允许的地方，把它换成「握住的根描述符加 <code class="inline">openat2</code>」；在不允许的地方，把那个进程放进一个命名空间或沙箱里。然后把硬链接那条测试加上，因为它是唯一一个能从每一次符号链接修复里活下来的情形，也是多数团队压根没写过的那一条。</p>
+    </div>
+  </div>
+</section>
