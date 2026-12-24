@@ -1,0 +1,147 @@
+<p class="lede">如果你正在为一个智能体挑选 RL 目标函数，文献会先递给你一场关于裁剪的争论，而你会在上面花掉一周。这四个算法里有三个的差别，只在于「哪些 token 保住自己的梯度」——而在任何一个像样的框架里，这个选择都只是一个配置键，一个下午就能翻完。第四个改的是「哪些<em>任务</em>根本能不能进到这一批」——在 DAPO 自己的累积消融里，这是整张表上单项最大的一步。先调采样器。</p>
+
+<section>
+  <h2>速览</h2>
+  <p>四者优化的是同一个组相对目标：为每条提示采样一组回答，打分，然后把策略推向那些高于本组均值的回答。它们分道扬镳的地方，只有损失函数里的一行。</p>
+
+  <table>
+    <thead>
+      <tr><th>算法</th><th>重要性比值算在哪一级</th><th>裁剪作用于什么</th><th>它回应的是哪种失败</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>GRPO（基线）</td><td>逐 token</td><td>目标函数，上下界对称</td><td>没有——它就是其余三者要打补丁的那个</td></tr>
+      <tr><td>DAPO</td><td>逐 token</td><td>目标函数，上界解耦</td><td>熵坍缩、截断噪声、零信号的组</td></tr>
+      <tr><td>GSPO</td><td>逐序列（按长度归一）</td><td>整条回答的比值</td><td>MoE 训练中的专家激活抖动</td></tr>
+      <tr><td>CISPO</td><td>逐 token</td><td>重要性权重，而非目标函数</td><td>被挤出信任域的 token 丢掉梯度</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/grpo-vs-dapo-vs-gspo-vs-cispo/compare-where-the-ratio-lives.svg" alt="三列，展示各家把重要性比值放在哪一级：逐 token 并裁剪目标函数、逐序列、逐 token 但裁剪权重。" width="900" height="300" loading="lazy" />
+    <figcaption>整场公开争论，就在这一行里：比值按什么粒度计算，裁剪算子又作用在什么上。</figcaption>
+  </figure>
+
+  <p>那张表就是全部分类法，这也正是为什么「测一下」比「论证一番」更便宜。2026 年一份覆盖七个开源 RL 框架的综述发现，序列级重要性加权在 verl、TRL、OpenRLHF、NeMo-RL、ROLL、slime 与 AReaL 中一概可用——差别只在配置键叫什么名字。算法这一层已经商品化了；至于剩下的真正风险在哪，见<a href="/zh/deep-dives/training-agentic-models/rl-for-tool-use">面向工具调用的 RL</a>。</p>
+</section>
+
+<section>
+  <h2>GRPO —— 人人都在打补丁的那个基线</h2>
+
+  <p>GRPO 去掉了价值网络：它不去学一个 critic，而是为同一条提示采样一组 G 个回答，再把每个奖励对本组自身的均值与标准差做归一化。正是这一点让它便宜到能真的跑在智能体轨迹上，而它也同时是下面每一个问题的源头。</p>
+
+  <p>其中有两个问题在实践中要紧。其一，围绕 1 的对称裁剪区间限定了任何单个 token 的概率能被往上推多远；而对一个低概率 token 来说，上界远早于下界就咬住了——于是代表探索的那些 token，恰恰就是被裁剪压住的那些，训练过程中熵随之下滑。其二，也更要命：当一组里每个回答都拿到相同的奖励时，标准差为零，该组里每个 token 的优势也就是零。这条提示在你的数据集里，评估它要花掉整整一组 rollout，而它对梯度的贡献是零。</p>
+
+  <div class="callout">
+    <p><strong>要刻进脑子里的算术：</strong>在组相对优势之下，一个你的策略每次都做对的任务，和一个它从来做不对的任务，是同一个任务——两者都产出一个「平的」组和一次为零的更新。你真正有效的训练集，只有当前处在中间通过率上的那些任务。</p>
+  </div>
+</section>
+
+<section>
+  <h2>DAPO —— 四处补丁，而只有一处是关于裁剪的</h2>
+
+  <p>DAPO（arXiv:2503.14476，字节跳动 Seed 与清华 AIR，发表于 NeurIPS 2025）是把 GRPO 跑上规模的开源参考实现。它的头条数字：以 Qwen2.5-32B 为底座，在 AIME 2024 上拿到 50 分，对 DeepSeek-R1-Zero-Qwen-32B 的 47 分，而训练步数只用了一半。靠的是四项技术：</p>
+
+  <ul>
+    <li><strong>Clip-Higher</strong> —— 把裁剪的上界与下界解耦，让低概率 token 仍有机会被抬升。直接对付熵坍缩。</li>
+    <li><strong>Dynamic Sampling</strong> —— 把那些整组全对或全错的提示过滤掉，并持续采样，直到这一批里装满真正带信号的提示。</li>
+    <li><strong>Token-Level Policy Gradient Loss</strong> —— 按 token 而非按回答来归一化损失，使一条长思维链不会因为长而被降权。</li>
+    <li><strong>Overlong Reward Shaping</strong> —— 对被截断的样本施加一个长度感知的惩罚，而不是让截断登记为纯粹的失败、去污染奖励。</li>
+  </ul>
+
+  <figure>
+    <img src="/blogs/grpo-vs-dapo-vs-gspo-vs-cispo/data-aime-ladder.svg" alt="柱状图：Qwen2.5-32B 底座上的 AIME 2024 分数——朴素 GRPO 约 30，缺少 token 级损失与动态采样的 DAPO 为 44，DeepSeek-R1-Zero-Qwen-32B 为 47，完整 DAPO 为 50。" width="900" height="400" loading="lazy" />
+    <figcaption>AIME 2024，Qwen2.5-32B 底座。44 这个数字出自该项目自己的仓库，对应一次缺少 token 级损失与动态采样的运行。</figcaption>
+  </figure>
+
+  <p>有意思的是次序。在论文的累积消融里，从三十出头的朴素 GRPO 基线一路攀到四十七八，是由截断处理、clip-higher 与 token 级损失拼起来的——而最后跃上 50 的那一步是动态采样，也是表中单项贡献最大的一项。关于这份消融，二手转述在「每项技术各占多少」上说法不一，所以精确的分解请以论文为准；没有争议的是：最大的那根具名杠杆，动的是这一批数据，而不是损失函数。</p>
+
+  <p>动态采样有一项被准确率数字盖住的代价：你是在丢掉已经跑完的 rollout 组。算力花出去了，梯度没拿回来。这笔买卖划不划算，完全取决于你有多少条提示是「平的」——而那是你任务分布的性质，不是算法的性质，正是<a href="/zh/deep-dives/training-agentic-models/curriculum-and-task-selection">课程与任务选择</a>要谈的主题。</p>
+</section>
+
+<section>
+  <h2>GSPO —— 把比值搬到序列上，因为奖励本来就在序列上</h2>
+
+  <p>GSPO（arXiv:2507.18071，Qwen 团队，2025）只改了一处：在整条回答上计算重要性比值，按长度归一，然后裁剪<em>那个</em>比值。它的论据是单位对齐——奖励是发给一条序列的，那么修正项也该是。</p>
+
+  <p>促成它的那种失败很具体，哪怕你永远不用 GSPO 也值得知道。在一个混合专家模型里，一个 token 路由到哪些专家，可能在一次策略更新之后就变了；于是新旧策略之间的逐 token 比值，量到的有一部分是路由的变化，而不是概率的变化。GRPO 下的绕行办法叫 Routing Replay：把旧策略激活的专家缓存下来，再回放一遍。GSPO 的卖点是序列级比值让这件事变得不必要；Qwen 团队报告它在 Qwen3-30B-A3B 底座上于 AIME'24、LiveCodeBench 与 CodeForces 上胜过 GRPO，并把 Qwen3 一系的改进归功于它。</p>
+
+  <p>还有一项更平淡、却往往左右真实部署的好处：因为只需要序列级的似然，你可以直接用推理引擎已经返回的似然，而不必在训练引擎里重算一遍。在一套 rollout 主导墙钟时间的智能体 RL 栈里，删掉一次重算，比多拿一分 AIME 更像是运营层面的胜利。</p>
+
+  <div class="callout warn">
+    <p><strong>不要把 GSPO 当成已有定论。</strong>ScaleRL 研究（arXiv:2510.13786）报告 GSPO 的训练在中途发散、性能骤降。2026 年的一项后续工作则主张，收益来自序列级<em>裁剪</em>所起的正则化作用，而根本不来自序列级重要性采样，并报告在 Qwen3-30B-A3B 上加与不加 IS 项的学习曲线几乎重合。此外，至少一项独立消融发现 token 级裁剪直接胜过序列级变体。</p>
+  </div>
+</section>
+
+<section>
+  <h2>CISPO —— 别裁剪目标函数，裁剪权重</h2>
+
+  <p>CISPO 出自 MiniMax-M1 技术报告（arXiv:2506.13585）。它的诊断是：问题不在比值算在哪一级，而在裁剪<em>做了什么</em>。对目标函数的硬裁剪会把一个 token 整个从更新里拿掉——而在推理轨迹里，撞上边界的那些 token 往往正是关键的那几个（「等等」「然而」「再核对一遍」），也就是一条思维链转向时的那些低概率连接词。</p>
+
+  <p>于是 CISPO 保留逐 token 的比值，转而裁剪重要性采样<em>权重</em>，并把裁剪后的权重当作一个 stop-gradient 常量。每个 token 都保住一份与其优势成正比的梯度；被限住的只是极端权重的量级。作者明说这会让梯度带上一点偏差，而在他们的实验里，权重完全没有设下界。</p>
+
+  <p>它报出的结果是这组算法里最强的效率宣称：相对 DAPO 有 2 倍提速——用一半的训练步数达到 DAPO 的表现——出自一次以 Qwen2.5-32B 为底座、在 AIME 2024 上对 GRPO、DAPO 与 CISPO 的受控对比。请把它读作「在一套设定下对整体算法的对比」，而不是一次单独隔离裁剪选择的消融；论文并没有隔离它，也还没有第三方独立复现过这个数字。</p>
+</section>
+
+<section>
+  <h2>这四处改动真正的共同点</h2>
+
+  <figure>
+    <img src="/blogs/grpo-vs-dapo-vs-gspo-vs-cispo/data-feature-matrix.svg" alt="特性矩阵：四个算法 × 四条轴——梯度覆盖、MoE 稳定性、对裁剪阈值的鲁棒性，以及是否改变哪些任务进入这一批。" width="900" height="400" loading="lazy" />
+    <figcaption>四行里有三行只在前三列上有差别。最后一列里有东西的，只有 DAPO。</figcaption>
+  </figure>
+
+  <p>把它们并排摆好，这个规律就很难再装作看不见。Clip-Higher 把边界放宽，好让更多 token 保住梯度。CISPO 裁剪权重，好让每个 token 都保住梯度。GSPO 把比值抬高一级，好让裁剪根本不再对单个 token 开火。对同一个问题的三种不同回答：哪些 token 能活着穿过信任域。ScaleRL 的实证结论正好落在同一个框架里——GRPO／DAPO 一系的目标函数对裁剪阈值的具体取值高度敏感，而 CISPO 与 GSPO 对它更鲁棒；对于那些存在目的就是「让阈值不再要紧」的改动来说，这正是你该预期的结果。</p>
+
+  <p>动态采样不在这场对话里。它根本不碰损失函数。它决定的是哪些提示获准做出贡献，而且它是唯一一处收益随「你数据的性质」而非「你模型的性质」放大的改动。对一次智能体 RL 运行来说，这个不对称性应该决定你的工作顺序：一个你从未测过的「平组率」，是你算力账单上一项产出字面意义为零的开支，而再多的裁剪调参也救不回来。</p>
+
+  <p>在挑算法之前先把它量出来。从你的训练分布里采 200 条提示，用当前策略每条跑一组 8 个，数一数有多少组的 8 个奖励完全相同。如果这个数超过三分之一左右，那么你真正有效的数据集远小于你的数据集——而不论你偏爱哪个目标函数，你都身处 DAPO 的那个区间里。</p>
+</section>
+
+<section>
+  <h2>该选哪一个</h2>
+  <table>
+    <thead>
+      <tr><th>情形</th><th>选 DAPO，如果……</th><th>选 GSPO，如果……</th><th>选 CISPO，如果……</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>稠密模型、可验证奖励、平组常见</td><td>是的——动态采样就是那根杠杆</td><td>只有在你同时加上采样过滤时</td><td>合理，同样要加采样过滤</td></tr>
+      <tr><td>大型 MoE 策略</td><td>预期会有路由驱动的比值噪声</td><td>这正是它被设计来应对的情形</td><td>也可行；MoE 上的证据较少</td></tr>
+      <tr><td>rollout 重算是你的瓶颈</td><td>帮不上忙</td><td>是的——可复用推理引擎的似然</td><td>帮不上忙</td></tr>
+      <tr><td>长推理轨迹、关键的稀有 token</td><td>Clip-Higher 能部分缓解</td><td>裁剪不再逐 token 起作用</td><td>这就是它明确的设计目标</td></tr>
+      <tr><td>你只有一周和一份 GPU 预算</td><td>从这里起步；它是开源参考实现</td><td>翻一下配置键，做个 A/B</td><td>翻一下配置键，做个 A/B</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="faq">
+  <h2>常见问题</h2>
+  <h3>这四个真的是不同的算法吗？</h3>
+  <p>它们是对同一个组相对目标的四处改动。在大多数开源框架里，你靠改一个配置键而不是改代码就能在它们之间切换——这也正是为什么「在你自己的任务上基准一下」比「读完这些比较文献」更便宜。</p>
+  <h3>什么是零方差组，或者说「平的」组？</h3>
+  <p>一条提示，其采样出的每个回答都拿到相同的奖励。在组相对优势之下，它们归一化后的优势全为零，于是这一组花掉了整整一组 rollout，却对梯度毫无贡献。</p>
+  <h3>GSPO 真的修好了 MoE 的不稳定吗？</h3>
+  <p>它是为此设计的，作者也报告它做到了。但 ScaleRL 报告 GSPO 的运行会在训练中途发散，而 2026 年的一项后续工作把收益归于序列级裁剪、而非序列级重要性采样。请把机制当作尚有争议，把配置键当作测起来很便宜。</p>
+  <h3>CISPO 相对 DAPO 的 2 倍提速是一次消融吗？</h3>
+  <p>不是。那是 MiniMax-M1 报告中，在 Qwen2.5-32B 底座上于 AIME 2024 对整体算法所做的一次受控对比。它并未隔离权重裁剪这一处改动，也还没有公开的独立复现。</p>
+  <h3>一支智能体团队该先试哪一个？</h3>
+  <p>先量你的平组率。如果它很高，那么不论你跑哪个目标函数，都该采用动态采样；裁剪变体是你之后再做 A/B 的二阶选择。</p>
+</section>
+
+<section>
+  <h2>延伸阅读</h2>
+  <h3>本站：</h3>
+  <ul>
+    <li><a href="/zh/deep-dives/training-agentic-models/rlvr-and-grpo-for-agents">面向智能体的 RLVR 与 GRPO</a> —— 这些目标函数所假定的可验证奖励设定。</li>
+    <li><a href="/zh/deep-dives/training-agentic-models/curriculum-and-task-selection">课程与任务选择</a> —— 为什么决定你有效训练集的是平组率，而不是数据集规模。</li>
+    <li><a href="/zh/concepts/sample-efficiency">样本效率与 rollout 预算</a> —— 这些结果全都以它为计量单位。</li>
+    <li><a href="/zh/deep-dives/training-agentic-models/rl-for-tool-use">面向工具调用与多步任务的 RL</a> —— 算法层商品化之后，真正的风险落在哪里。</li>
+    <li><a href="/zh/deep-dives/training-agentic-models/reward-design-and-hacking">奖励设计与奖励攻破</a> —— 你在优化的那个标量，实际奖励的是什么。</li>
+  </ul>
+  <h3>一手来源：</h3>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2503.14476">DAPO: An Open-Source LLM Reinforcement Learning System at Scale</a></li>
+    <li><a href="https://arxiv.org/abs/2507.18071">Group Sequence Policy Optimization</a></li>
+    <li><a href="https://arxiv.org/abs/2506.13585">MiniMax-M1: Scaling Test-Time Compute Efficiently with Lightning Attention</a> —— CISPO 的出处</li>
+    <li><a href="https://arxiv.org/abs/2510.13786">The Art of Scaling Reinforcement Learning Compute for LLMs</a> —— 即 ScaleRL 研究</li>
+  </ul>
+</section>

@@ -1,0 +1,147 @@
+<p class="lede">If you are picking an RL objective for an agent, the literature will hand you a clipping argument and you will spend a week on it. Three of these four algorithms differ only in which tokens keep their gradient, and in every serious framework that choice is a single config key you can flip in an afternoon. The fourth changes which <em>tasks</em> enter the batch at all — and in DAPO's own cumulative ablation that is the biggest single step on the board. Tune the sampler first.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>All four optimise the same group-relative objective: sample a group of responses per prompt, score them, and push the policy toward the ones that scored above the group's mean. They part company on one line of the loss.</p>
+
+  <table>
+    <thead>
+      <tr><th>Algorithm</th><th>Where the importance ratio lives</th><th>What gets clipped</th><th>The failure it answers</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>GRPO (baseline)</td><td>Per token</td><td>The objective, symmetric bounds</td><td>Nothing — it is the thing the others patch</td></tr>
+      <tr><td>DAPO</td><td>Per token</td><td>The objective, decoupled upper bound</td><td>Entropy collapse, truncation noise, zero-signal groups</td></tr>
+      <tr><td>GSPO</td><td>Per sequence (length-normalised)</td><td>The whole-response ratio</td><td>Expert-activation volatility in MoE training</td></tr>
+      <tr><td>CISPO</td><td>Per token</td><td>The importance weight, not the objective</td><td>Tokens dropped out of the trust region losing their gradient</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/grpo-vs-dapo-vs-gspo-vs-cispo/compare-where-the-ratio-lives.svg" alt="Three columns showing where each family places the importance ratio: per token with objective clipping, per sequence, and per token with weight clipping." width="900" height="300" loading="lazy" />
+    <figcaption>The entire public argument, in one line: at what granularity is the ratio computed, and what does the clip operator act on.</figcaption>
+  </figure>
+
+  <p>That table is the whole taxonomy, and it is also why the choice is cheaper to test than to theorise about. A 2026 survey of seven open RL frameworks found sequence-level importance weighting available in verl, TRL, OpenRLHF, NeMo-RL, ROLL, slime and AReaL alike — differing only in the name of the config key. The algorithm layer has commoditised; see <a href="/deep-dives/training-agentic-models/rl-for-tool-use">RL for tool use</a> for what that leaves as the real risk.</p>
+</section>
+
+<section>
+  <h2>GRPO — the baseline everyone is patching</h2>
+
+  <p>GRPO removes the value network: instead of learning a critic, it samples a group of G responses to the same prompt and normalises each reward against the group's own mean and standard deviation. That is what makes it cheap enough to run on agent trajectories at all, and it is also the source of every problem below.</p>
+
+  <p>Two of those problems matter in practice. First, a symmetric clip range around 1 bounds how far any one token's probability can be pushed up, and for a low-probability token the upper bound bites long before the lower one does — so the tokens that represent exploration are exactly the ones the clip suppresses, and entropy falls over training. Second, and more consequentially: when every response in a group earns the same reward, the standard deviation is zero and the advantage is zero for every token in the group. The prompt is in your dataset, it costs a full rollout group to evaluate, and it contributes nothing to the gradient.</p>
+
+  <div class="callout">
+    <p><strong>The arithmetic to internalise:</strong> a task your policy solves every time and a task it never solves are, under a group-relative advantage, the same task — both produce a flat group and a zero update. Your effective training set is only the tasks currently at an intermediate pass rate.</p>
+  </div>
+</section>
+
+<section>
+  <h2>DAPO — four patches, and only one of them is about clipping</h2>
+
+  <p>DAPO (arXiv:2503.14476, ByteDance Seed and Tsinghua AIR, published at NeurIPS 2025) is the open reference for making GRPO work at scale. Its headline: 50 points on AIME 2024 from Qwen2.5-32B, against 47 for DeepSeek-R1-Zero-Qwen-32B, using half the training steps. Four techniques get it there:</p>
+
+  <ul>
+    <li><strong>Clip-Higher</strong> — decouple the upper and lower clip bounds so low-probability tokens can still be promoted. Addresses entropy collapse directly.</li>
+    <li><strong>Dynamic Sampling</strong> — filter out prompts whose group came back all-correct or all-wrong, and keep sampling until the batch is full of prompts that actually carry signal.</li>
+    <li><strong>Token-Level Policy Gradient Loss</strong> — normalise the loss over tokens rather than over responses, so a long chain of thought is not down-weighted for being long.</li>
+    <li><strong>Overlong Reward Shaping</strong> — a length-aware penalty on truncated samples, instead of letting truncation register as plain failure and poison the reward.</li>
+  </ul>
+
+  <figure>
+    <img src="/blogs/grpo-vs-dapo-vs-gspo-vs-cispo/data-aime-ladder.svg" alt="Bar chart of AIME 2024 scores on Qwen2.5-32B: naive GRPO around 30, DAPO without token-level loss and dynamic sampling at 44, DeepSeek-R1-Zero-Qwen-32B at 47, full DAPO at 50." width="900" height="400" loading="lazy" />
+    <figcaption>AIME 2024, Qwen2.5-32B base. The project's own repository reports the 44 figure for a run missing token-level loss and dynamic sampling.</figcaption>
+  </figure>
+
+  <p>The ordering is the interesting part. In the paper's cumulative ablation, the step from a naive GRPO baseline in the low thirties up to the high forties is assembled from overlong handling, clip-higher and token-level loss — and the final jump to 50 is dynamic sampling, the largest single contribution in the table. Secondary write-ups of that ablation disagree on the per-technique attribution, so treat the exact decomposition as the paper's to confirm; what is not in dispute is that the biggest named lever is the one that changes the batch rather than the loss.</p>
+
+  <p>Dynamic sampling has a cost that the accuracy number hides: you are throwing away completed rollout groups. The compute is spent, the gradient is not. Whether that is a bargain depends entirely on how many of your prompts are flat, which is a property of your task distribution and not of the algorithm — the subject of <a href="/deep-dives/training-agentic-models/curriculum-and-task-selection">curriculum and task selection</a>.</p>
+</section>
+
+<section>
+  <h2>GSPO — move the ratio to the sequence, because the reward is on the sequence</h2>
+
+  <p>GSPO (arXiv:2507.18071, the Qwen team, 2025) makes one change: compute the importance ratio over the whole response, length-normalised, and clip <em>that</em>. The argument is unit alignment — the reward was assigned to a sequence, so the correction should be too.</p>
+
+  <p>The motivating failure is specific and worth knowing even if you never use GSPO. In a mixture-of-experts model, which experts a token routes to can change after a single policy update, so a per-token ratio between old and new policy is partly measuring a routing change rather than a probability change. The workaround under GRPO was Routing Replay: cache the old policy's activated experts and replay them. GSPO's pitch is that a sequence-level ratio makes that unnecessary, and the Qwen team reports it outperforming GRPO on AIME'24, LiveCodeBench and CodeForces on a Qwen3-30B-A3B base, crediting it in the Qwen3 line.</p>
+
+  <p>There is a second, more mundane benefit that tends to decide real deployments: because only sequence-level likelihoods are needed, you can use the likelihoods the inference engine already returned instead of recomputing them in the training engine. In an agent RL stack where rollouts dominate the wall clock, deleting a recomputation pass is a bigger operational win than a point of AIME.</p>
+
+  <div class="callout warn">
+    <p><strong>Do not read GSPO as settled.</strong> The ScaleRL study (arXiv:2510.13786) reports GSPO runs diverging mid-training with sudden performance drops. A 2026 follow-up argues the gain comes from sequence-level <em>clipping</em> acting as a regulariser rather than from sequence-level importance sampling at all, reporting near-overlapping learning curves with and without the IS term on Qwen3-30B-A3B. And at least one independent ablation finds token-level clipping beating the sequence-level variant outright.</p>
+  </div>
+</section>
+
+<section>
+  <h2>CISPO — stop clipping the objective, clip the weight</h2>
+
+  <p>CISPO comes from the MiniMax-M1 technical report (arXiv:2506.13585). Its diagnosis: the problem is not where the ratio is computed but what clipping <em>does</em>. A hard clip on the objective removes a token from the update entirely — and in reasoning traces the tokens that trip the bound are often the pivotal ones ("wait", "however", "recheck"), the low-probability connectives where a chain of thought changes direction.</p>
+
+  <p>So CISPO keeps the per-token ratio and clips the importance-sampling <em>weight</em> instead, treating the clipped weight as a stop-gradient constant. Every token keeps a gradient proportional to its advantage; only the magnitude of extreme weights is bounded. The authors are explicit that this makes the gradient slightly biased, and in their experiments they impose no lower bound on the weight at all.</p>
+
+  <p>The reported result is the strongest efficiency claim in this set: a 2× speedup over DAPO — matching DAPO's performance in half the training steps — in a controlled comparison of GRPO, DAPO and CISPO on AIME 2024 with a Qwen2.5-32B base. Read that as a whole-algorithm comparison in one setup, not as an ablation isolating the clipping choice; the paper does not isolate it, and nobody else has reproduced the figure independently.</p>
+</section>
+
+<section>
+  <h2>What the four edits actually have in common</h2>
+
+  <figure>
+    <img src="/blogs/grpo-vs-dapo-vs-gspo-vs-cispo/data-feature-matrix.svg" alt="Feature matrix: four algorithms by four axes — gradient coverage, MoE stability, clip-threshold sensitivity, and whether it changes which tasks enter the batch." width="900" height="400" loading="lazy" />
+    <figcaption>Three of the four rows differ only in the first three columns. Only DAPO has anything in the last one.</figcaption>
+  </figure>
+
+  <p>Line them up and the pattern is hard to unsee. Clip-Higher widens the bound so more tokens keep a gradient. CISPO clips the weight so every token keeps a gradient. GSPO moves the ratio up a level so the clip stops firing on individual tokens at all. Three different answers to one question: which tokens survive the trust region. ScaleRL's practical finding fits the same frame — GRPO/DAPO-style objectives are highly sensitive to the exact clipping threshold, while CISPO and GSPO are more robust to it, which is what you would expect from edits whose whole purpose is to stop the threshold mattering.</p>
+
+  <p>Dynamic sampling is not in that conversation. It does not touch the loss. It decides which prompts are allowed to contribute, and it is the one edit whose benefit scales with a property of your data rather than of your model. For an agent RL run that is the asymmetry that should set your order of work: a flat-group rate you have never measured is a line item on your compute bill that produces literally nothing, and no amount of clip tuning recovers it.</p>
+
+  <p>Measure it before you choose an algorithm. Sample 200 prompts from your training distribution, run one group of 8 on your current policy, and count the groups where all 8 rewards are identical. If that number is above about a third, your effective dataset is much smaller than your dataset, and you are in DAPO's regime regardless of which objective you prefer.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Pick DAPO if…</th><th>Pick GSPO if…</th><th>Pick CISPO if…</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Dense model, verifiable rewards, flat groups common</td><td>Yes — dynamic sampling is the lever</td><td>Only if you also add a sampling filter</td><td>Reasonable, plus a sampling filter</td></tr>
+      <tr><td>Large MoE policy</td><td>Expect routing-driven ratio noise</td><td>The case it was designed for</td><td>Also viable; less evidence on MoE</td></tr>
+      <tr><td>Rollout recomputation is your bottleneck</td><td>No help</td><td>Yes — reuse inference-engine likelihoods</td><td>No help</td></tr>
+      <tr><td>Long reasoning traces, pivotal rare tokens</td><td>Clip-Higher partially helps</td><td>Clip no longer acts per token</td><td>The explicit design goal</td></tr>
+      <tr><td>You have one week and one GPU budget</td><td>Start here; it is the open reference implementation</td><td>Flip the config key and A/B it</td><td>Flip the config key and A/B it</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Are these four actually different algorithms?</h3>
+  <p>They are four edits to one group-relative objective. In most open frameworks you move between them by changing a config key, not by changing code, which is why benchmarking them on your own task is cheaper than reading the comparative literature.</p>
+  <h3>What is a zero-variance or "flat" group?</h3>
+  <p>A prompt where every sampled response earns the same reward. Under a group-relative advantage the normalised advantage is zero for all of them, so the group costs a full rollout and contributes nothing to the gradient.</p>
+  <h3>Does GSPO really fix MoE instability?</h3>
+  <p>It was designed to, and its authors report it does. But ScaleRL reports GSPO runs diverging mid-training, and a 2026 follow-up attributes the benefit to sequence-level clipping rather than to sequence-level importance sampling. Treat the mechanism as contested and the config key as cheap to test.</p>
+  <h3>Is CISPO's 2× speedup over DAPO an ablation?</h3>
+  <p>No. It is a controlled comparison of whole algorithms on AIME 2024 with a Qwen2.5-32B base, in the MiniMax-M1 report. It does not isolate the weight-clipping change, and no independent reproduction has been published.</p>
+  <h3>Which one should an agent team try first?</h3>
+  <p>Measure your flat-group rate first. If it is high, adopt dynamic sampling whatever objective you run; the clipping variant is a second-order choice you can A/B afterwards.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/deep-dives/training-agentic-models/rlvr-and-grpo-for-agents">RLVR and GRPO for agents</a> — the verifiable-reward setting these objectives assume.</li>
+    <li><a href="/deep-dives/training-agentic-models/curriculum-and-task-selection">Curriculum and task selection</a> — why the flat-group rate, not the dataset size, is your effective training set.</li>
+    <li><a href="/concepts/sample-efficiency">Sample efficiency and the rollout budget</a> — the unit all of these results are denominated in.</li>
+    <li><a href="/deep-dives/training-agentic-models/rl-for-tool-use">RL for tool use and multi-step tasks</a> — where the real risk sits once the algorithm layer commoditises.</li>
+    <li><a href="/deep-dives/training-agentic-models/reward-design-and-hacking">Reward design and hacking</a> — what the scalar you are optimising actually rewards.</li>
+  </ul>
+  <h3>Primary sources:</h3>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2503.14476">DAPO: An Open-Source LLM Reinforcement Learning System at Scale</a></li>
+    <li><a href="https://arxiv.org/abs/2507.18071">Group Sequence Policy Optimization</a></li>
+    <li><a href="https://arxiv.org/abs/2506.13585">MiniMax-M1: Scaling Test-Time Compute Efficiently with Lightning Attention</a> — introduces CISPO</li>
+    <li><a href="https://arxiv.org/abs/2510.13786">The Art of Scaling Reinforcement Learning Compute for LLMs</a> — the ScaleRL study</li>
+  </ul>
+</section>

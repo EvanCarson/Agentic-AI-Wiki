@@ -1,0 +1,90 @@
+<section class="phase">
+  <div class="phase-num">T15</div>
+  <div class="week">Deep Dive &middot; Training Agentic Models</div>
+  <h2>Curriculum and task selection: your training set is smaller than you think.</h2>
+  <p class="goal">Under every group-relative objective in common use, a task teaches your policy nothing unless it currently passes sometimes and fails sometimes — and "sometimes" is measured against the policy as it is this epoch, not as it was when you collected the data. So the training set you are actually fitting is a moving subset of the one you curated, you are paying full rollout price for the rest, and the job of a curriculum is not to order tasks nicely but to keep that subset from emptying out.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The arithmetic that makes a task informative</h3>
+
+    <p>GRPO and its descendants estimate advantage from a group of responses to the same prompt, normalised against the group's own statistics. When all G sampled responses earn the same reward, the group has zero variance: the mean equals every member, the centred advantage is zero for every token, and the gradient contribution of that prompt is exactly nothing. This is not an approximation or a small effect. It is an identity.</p>
+
+    <p>Two very different tasks produce that identity. A task your policy solves on all 8 samples, and a task it fails on all 8. From the optimiser's point of view they are the same task — both are silent. Informative tasks are the ones whose pass rate at the current policy sits strictly between 0 and 1, and the closer to the middle, the higher the variance and the stronger the signal per rollout.</p>
+
+    <p>That is the whole mechanism, and it has an immediate consequence that most teams meet by accident: a dataset of 1,000 well-chosen tasks can have an effective size of 300, and nothing in your training logs will say so. Loss goes down, steps complete, and 70% of your compute went into flat groups. <a class="xref" href="/concepts/sample-efficiency">Sample efficiency</a> is the frame; this page is the operational version of it.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Difficulty is a relation, so a sorted list goes stale</h3>
+
+    <p>The classical curriculum — easy tasks first, hard tasks later, ordered once before training — assumes difficulty is a property of the task. For agent RL it is not. Difficulty is a relation between the task and the policy's current competence, and the training run exists precisely to change one side of that relation.</p>
+
+    <p>So any ordering you fix offline is correct for at most the first few hundred steps. The tasks you labelled "easy" become all-pass and go silent. The tasks you labelled "hard" stay all-fail and were never speaking. The informative band migrates upward through your dataset as training proceeds, and a static schedule cannot follow it — it can only approximate the trajectory you guessed in advance.</p>
+
+    <p>This is why the technique that works in practice is not a schedule but a <strong>filter applied online</strong>. DAPO's dynamic sampling is the canonical implementation: sample a group, discard the prompt if the group came back uniform, and keep sampling fresh prompts until the batch is full of groups that carry signal. In DAPO's own cumulative ablation, that filter is the largest single named contribution — the step that takes the reported AIME 2024 result on Qwen2.5-32B to 50 points, against 47 for a strong contemporary baseline at twice the training steps. Note what it is not: it is not a better loss. It is a better batch.</p>
+
+    <div class="callout">
+      <p><strong>Restatement for your run-book:</strong> a curriculum for agent RL is a function evaluated every batch, not a list sorted before the run. If you can state your curriculum as a CSV, it is already the wrong shape.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>What the filter costs, stated honestly</h3>
+
+    <p>Dynamic sampling does not make flat groups cheap. It makes them visible. You still ran the rollouts; you simply decline to take a gradient step on them and go buy more.</p>
+
+    <p>Work a concrete case. 1,000 prompts, group size 8, one epoch: 8,000 rollouts. Suppose 55% of prompts come back uniform at the current policy — a plausible figure early in a run on a task set with a wide difficulty spread. That is 4,400 rollouts whose gradient contribution is zero. If an agent rollout costs you $0.40 and three minutes of wall clock (a modest estimate once tool calls and a sandbox are in the price), the epoch costs $3,200 and 400 GPU-hours-equivalent of environment time, of which $1,760 and 220 hours bought nothing.</p>
+
+    <p>Dynamic sampling's gain is not that the $1,760 disappears — it is that every <em>step</em> you take is a full-signal step, so you need fewer of them to reach the same validation score, and the end-to-end bill falls even though the per-batch bill rises. Whether that trade wins depends entirely on your flat-group rate, which is why it is the number to measure before you adopt or reject the technique.</p>
+
+<pre class="standalone"><span class="c-cm"># Measure before you tune. One group per prompt, current policy.</span>
+flat = 0
+<span class="c-kw">for</span> p <span class="c-kw">in</span> <span class="c-fn">sample</span>(train_prompts, 200):
+    rs = [<span class="c-fn">reward</span>(<span class="c-fn">rollout</span>(policy, p)) <span class="c-kw">for</span> _ <span class="c-kw">in</span> <span class="c-fn">range</span>(8)]
+    <span class="c-kw">if</span> <span class="c-fn">max</span>(rs) == <span class="c-fn">min</span>(rs): flat += 1
+<span class="c-out"># flat/200 above ~0.33 -> your effective dataset is a third smaller at least</span>
+<span class="c-out"># and your quoted rollout budget is fiction</span></pre>
+
+    <p>Re-measure it at intervals, not once. The rate is a function of the policy, and a run that starts at 55% flat can reach 80% by the time it plateaus — which is usually what a plateau <em>is</em>.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Keeping the informative band populated</h3>
+
+    <p>Filtering is defensive: it stops you wasting gradient steps. It does not create informative tasks, and once enough of your dataset has gone all-pass, no filter can conjure signal from what remains. Three supply-side moves do the actual work.</p>
+
+    <p><strong>Parameterise difficulty in the environment rather than in the task list.</strong> If a task is "fix the failing test in this repo", its difficulty knobs are the number of files you expose, whether the stack trace is included, how many turns you allow, and whether a working example sits nearby. An environment that takes those as arguments can be re-tuned to the current policy for free, every epoch. A fixed corpus of scraped tasks cannot. This is the main reason <a class="xref" href="/deep-dives/training-agentic-models/environment-engineering-for-rl">environment engineering</a> pays better than dataset collection for agent RL.</p>
+
+    <p><strong>Seed new tasks from recent failures.</strong> The all-fail bucket is not worthless — it is the frontier. A task the policy fails 8 out of 8 times, made one notch easier (one fewer hop, one extra hint, a smaller repository), often lands exactly in the informative band. That makes your failure log the highest-yield source of new training tasks you own, and it is already being written.</p>
+
+    <p><strong>Increase reward granularity before you increase task count.</strong> A binary pass/fail reward puts every near-miss in the all-fail bucket. A reward with partial credit for verifiable subgoals — tests compiled, correct file located, schema validated — splits that bucket and moves a slice of it into the band without adding a single task. The design constraints are in <a class="xref" href="/deep-dives/evaluating-agents/scoring-partial-progress">scoring partial progress</a> and the trade-offs between learned and rule-based step credit in <a class="xref" href="/deep-dives/training-agentic-models/process-vs-outcome-rewards">process vs outcome rewards</a>.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Two ways a curriculum quietly breaks the run</h3>
+
+    <p><strong>It selects for what the verifier can see.</strong> "Keep tasks with intermediate pass rate" is a filter on your <em>scorer's</em> behaviour, not on the tasks' importance. A task whose reward function is noisy will show intermediate pass rates for the wrong reason — the policy is stable, the grader is flipping — and such tasks survive the filter preferentially, because noise looks exactly like learnable difficulty from the outside. You can separate the two: re-run a fixed policy on the same prompt 8 times and look at the spread. Variance under a frozen policy is grader variance, and those tasks should be fixed or dropped, not trained on. The statistics are in <a class="xref" href="/deep-dives/evaluating-agents/eval-variance-and-statistical-power">eval variance and statistical power</a>.</p>
+
+    <p><strong>It drifts toward gameable rewards.</strong> Tasks with a shortcut show intermediate pass rate for longer than honest tasks, because the policy is climbing toward the shortcut rather than the goal. A filter that keeps high-variance tasks therefore keeps hackable tasks in the batch longer than it keeps solid ones, and the curriculum becomes a selection pressure for reward hacking rather than against it. Audit the retained set periodically by reading trajectories, not scores — see <a class="xref" href="/deep-dives/training-agentic-models/reward-design-and-hacking">reward design and hacking</a>.</p>
+
+    <p>There is also a plainer failure worth naming: the retained set can drift away from the distribution you deploy on. If the informative band happens to be concentrated in one task family, you will spend an epoch becoming better at that family and your deployment metric will not move. Hold out a fixed, unfiltered validation slice drawn from the real distribution and judge the run on that, never on training-set reward.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What to instrument, and in what order</h3>
+
+    <p>Three dashboards, and they are cheap. <strong>Flat-group rate per epoch</strong>, split into all-pass and all-fail — the two have opposite remedies, and a single combined number hides which problem you have. <strong>Pass-rate histogram</strong> across the task set, so you can watch the band migrate and see how much mass is left in it. <strong>Retained-set composition</strong> by task family, which is how you catch distribution drift before the validation slice tells you.</p>
+
+    <p>The order of work follows from that. Measure the flat-group rate first; if it is low, you do not have a curriculum problem and should go tune something else. If all-pass dominates, your task set has been outgrown and you need harder variants. If all-fail dominates, your reward is too coarse or your environment too hostile, and more tasks will not help. Only then is the choice of objective — and which variant of the clipping argument you prefer, as laid out in <a class="xref" href="/blogs/grpo-vs-dapo-vs-gspo-vs-cispo">the comparison of GRPO, DAPO, GSPO and CISPO</a> — worth your week.</p>
+
+    <div class="callout tip">
+      <p><strong>Do this before your next RL run.</strong> Run the 200-prompt flat-group probe above and plot the pass-rate histogram. If more than a third of your prompts are flat, do not start the run — spend the day building one difficulty knob into the environment and one rule for generating an easier variant of a failed task. That day buys back more than any objective change on this list, because it is the only intervention that raises the ceiling rather than reducing the waste beneath it.</p>
+    </div>
+  </div>
+</section>
