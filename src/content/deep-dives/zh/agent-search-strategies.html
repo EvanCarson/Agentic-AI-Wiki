@@ -1,74 +1,122 @@
 <section class="phase">
   <div class="phase-num">D5</div>
   <div class="week">深入解析 · 架构与模式</div>
-  <h2>搜索策略——在轨迹上分支。</h2>
-  <p class="goal">当单一轨迹太脆弱时，你探索多条并择优。Best-of-N、自一致性（self-consistency）、思维树（tree-of-thought）与思维图（graph-of-thought）是同一谱系上的点：花更多推理算力拓宽搜索，再付一个选择器来挑选。本文涵盖这条谱系、乘性成本，以及对可用打分信号的承重依赖。</p>
+  <h2>在智能体轨迹上做搜索，卡住你的是不可逆性，不是你的打分器。</h2>
+  <p class="goal">推理搜索那套文献假设候选可以随手扔掉；而一个已经把邮件发出去的智能体分支不是候选，它是既成事实。就这一点差别，把所有东西的次序都重排了：你只能在一条轨迹里「可重放的那段前缀」上分叉，所以工程问题是这段前缀到哪里为止——而「先搞个好打分器」这句常见建议，必要、却不充分，而且排在第二位。成本模型也倒过来了：当共享前缀被缓存之后，token 倍数远比看上去小，而真正会把第三方 API 打趴下的，是工具调用与配额的倍数。</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>统一思想：生成候选，再选择。</h3>
+    <h3>同一条谱系，不同的对象。</h3>
 
-    <p>单轨迹模式（ReAct、plan-and-execute）承诺单一路径。若早期某步错了，整次运行就错。搜索模式通过探索多条路径并从中选择来对冲。每种搜索方法回答三个问题：<em>如何分支</em>（采样 N 个独立答案，或展开一棵部分状态的树），<em>如何打分</em>一个节点或一个完成的候选，以及<em>如何选出</em>赢家。打分搞错，整个家族就崩塌——这是反复出现的主题。</p>
+    <p>每一种搜索方法都在回答三个问题：怎么分叉、怎么打分、怎么选。Best-of-N 独立采样若干次，留下最好的那个。自洽性（self-consistency）在一个小而离散的答案空间上投票。思维树展开部分状态并支持回溯。思维图把树推广成 DAG，好让部分结果能被合并。这条谱系在推理那一侧已经被妥当处理过了——算力曲线见<a class="xref" href="/zh/deep-dives/reasoning-and-test-time-compute/inference-time-scaling">推理时扩展</a>，结构见<a class="xref" href="/zh/deep-dives/reasoning-and-test-time-compute/tree-and-graph-of-thought">思维树与思维图</a>，打分见<a class="xref" href="/zh/deep-dives/reasoning-and-test-time-compute/verifier-guided-search">验证器引导的搜索</a>——本页不重复它。</p>
 
-    <ul>
-      <li><strong>Best-of-N / 拒绝采样。</strong>生成 N 个独立尝试，各自打分，返回最佳。尝试之间不共享结构。极易并行。</li>
-      <li><strong>自一致性。</strong>采样 N 条思维链，取多数答案。"打分器"是一次投票——仅当答案空间小且离散（最终数值答案、标签）时奏效。</li>
-      <li><strong>思维树（ToT）。</strong>把问题分解为步骤；每步生成多个候选续写，给部分状态打分，并搜索（BFS/DFS/beam）带回溯。在问题困难处花费算力。</li>
-      <li><strong>思维图（GoT）。</strong>把树推广为 DAG：想法可被合并与精化，而不仅分支。对部分解应被组合的问题很强大；工程量最重。</li>
-    </ul>
+    <p>本页要讲的，是当被分叉的那个东西变成一条<em>智能体轨迹</em>时，这四者身上会发生什么：一条把模型轮次与「读写真实系统的工具调用」交织在一起的序列。一条推理链是一个字符串。一条轨迹是一个字符串，外加一串留在世界上的作用。扔掉字符串是免费的。扔掉那些作用是一个项目。</p>
+
+<pre class="standalone"># the same branch, two objects
+reasoning branch   tokens generated, tokens discarded          cost: tokens
+agent branch       tokens + 4 reads + 1 write + a webhook      cost: tokens,
+                                                                     quota,
+                                                                     and a row
+                                                                     in someone
+                                                                     else's DB</pre>
+
+    <p>所以第一个设计问题不是「用哪种结构」，而是「在这条轨迹上我还能往前分叉到多远」。本文其余的一切，都从这个答案里推出来。</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>一次树搜索的形态。</h3>
+    <h3>找到那条不可逆边界；搜索只活在它之前。</h3>
 
-<pre class="standalone"><span class="c-cm"># Tree-of-thought, beam search variant</span>
-frontier = [<span class="c-fn">root</span>(task)]
-<span class="c-kw">for</span> depth <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_DEPTH):
-    candidates = []
-    <span class="c-kw">for</span> node <span class="c-kw">in</span> frontier:
-        <span class="c-kw">for</span> thought <span class="c-kw">in</span> generator.<span class="c-fn">expand</span>(node, k=BRANCH):
-            child = node.<span class="c-fn">extend</span>(thought)
-            child.score = <span class="c-fn">evaluate</span>(child)     <span class="c-cm"># the load-bearing call</span>
-            candidates.<span class="c-fn">append</span>(child)
-    frontier = <span class="c-fn">top_k</span>(candidates, BEAM_WIDTH)  <span class="c-cm"># prune; backtrack implicit</span>
-    <span class="c-kw">if</span> <span class="c-fn">any</span>(c.is_solution <span class="c-kw">for</span> c <span class="c-kw">in</span> frontier):
-        <span class="c-kw">break</span>
-<span class="c-kw">return</span> <span class="c-fn">best</span>(frontier)</pre>
+    <p>把一条轨迹走一遍，给每个工具调用标上「可重放」或「不可重放」。对一个稳定数据源的读取是可重放的。对一个按次收费的源的读取是可重放但计量的。一个带幂等键的写入，在<em>键被定死之后</em>是可重放的——这句话比听上去更强，也正是<a class="xref" href="/zh/operations/agentops/idempotency-and-retries">幂等与重试</a>在这里承重的原因。一个没有幂等键的写入、一条通知、一笔支付、一次外部状态迁移——不可重放；它一旦执行，这条轨迹的分支因子就塌到 1，不管你的搜索预算怎么说。</p>
 
-    <p>注意成本：模型调用大致按 <code class="inline">BRANCH × BEAM_WIDTH × MAX_DEPTH</code> 增长，每个节点还要付一次 <code class="inline">evaluate()</code> 调用。一棵适度的树（分支 3、beam 3、深度 4）为一个答案就是数十次模型调用量级。这不是微调；这是另一个成本区间。</p>
+<pre class="trace standalone"><span class="c-out">t0  search_tickets(q)            replayable          <- branch freely
+t1  read_customer(id)            replayable          <- branch freely
+t2  draft_reply(...)             replayable          <- branch freely
+t3  post_reply(ticket, body)     NOT replayable      <- boundary
+t4  close_ticket(id)             NOT replayable</span>
+<span class="c-err">     anything after t3 is one trajectory, whatever your search budget says</span></pre>
+
+    <p>三条后果，按「被漏掉的频率」从低到高排列。</p>
+
+    <p>第一，<strong>搜索是一种前缀技术。</strong>要么早早分叉、并在边界之前收敛，要么干脆不分叉。一次树搜索若在深度六处才发现自己在深度二需要换一个动作，而深度三已经写过东西，那它没有任何地方可回退。</p>
+
+    <p>第二，<strong>这条边界是可以挪动的，而挪它通常才是价值更高的工程。</strong>一个 dry-run 模式、一个「算出作用但不提交」的预览，或者目标系统的一份沙箱副本，都能把一个不可重放的调用变成可重放的，从而把它底下那整棵子树买回来——见<a class="xref" href="/zh/concepts/dry-run-and-preview">试运行与预览</a>。团队往往伸手去加大 beam 宽度，而更便宜的胜利是给某一个工具加上一个 <code class="inline">commit: false</code> 参数。</p>
+
+    <p>第三，<strong>你的搜索预算该花在边界处，而不是平摊开来。</strong>多一个候选的价值，正比于下一步有多不可逆。给一份人类还会复核的草稿分三路，是在花钱改进一个已经被复核盖住的环节；而给「那一个动钱的调用」分三路再做选择，是同一笔钱瞄准了没有第二次机会的那一步。<a class="xref" href="/zh/concepts/blast-radius">影响半径</a>是这项分配的正确索引。</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>打分信号决定这一切是否奏效。</h3>
+    <h3>token 倍数比你以为的小；配额倍数比你以为的大。</h3>
 
-    <p>每种搜索方法的质量都被其评估器质量封顶。信号层级，由优到劣：</p>
+    <p>关于 best-of-N 的民间成本模型是「什么都乘以 N」。有了提示词缓存之后，这个说法错得足以改变决策。从一个共同前缀分出去的若干分支共享那段前缀，而共享前缀是智能体提示词里最适合缓存的那个对象。在 Claude Opus 5.6 上（其 2026 年 12 月的公开价目是每百万输入 token 4 美元、每百万输出 20 美元、每百万缓存命中 0.20 美元），从一段 60,000 token 的轨迹前缀分出八路，算出来是这样。</p>
 
-    <ul>
-      <li><strong>真相校验器</strong>（测试通过、方程平衡、工具成功）。搜索在此大放异彩——它是对照神谕的并行假设检验。这是 ToT/best-of-N 给出最大、最可靠收益之处。</li>
-      <li><strong>结构化标准 / 程序化启发式。</strong>当标准具体且有区分度时尚可。</li>
-      <li><strong>LLM 作为裁判的自评。</strong>弱且有偏。在最初促使搜索的那些困难案例上，裁判往往无法比随机更好地排序候选。在一个差裁判上做 best-of-N，只会找出裁判最自信的答案，而非正确答案。</li>
-      <li><strong>多数投票（自一致性）。</strong>仅当正确答案是众数样本时奏效。当模型系统性偏向某个错误答案时失效——投票放大该偏差。</li>
-    </ul>
+<pre class="standalone"><span class="c-cm"># 8 branches, 60k shared prefix, 2k of new output each, Opus 5.6, Dec 2026</span>
+<span class="c-cm"># naive model: 8x the whole prompt</span>
+8 * 60_000 * 4.00 / 1e6   = <span class="c-out">$1.920</span>
+<span class="c-cm"># actual: prefix is a cache read per branch, output is the only full-price part</span>
+8 * 60_000 * 0.20 / 1e6   = <span class="c-out">$0.096</span>
+8 *  2_000 * 20.0 / 1e6   = <span class="c-out">$0.320</span>
+                   total  = <span class="c-out">$0.416</span>   <span class="c-cm"># 4.6x less than the naive estimate</span>
+<span class="c-cm"># and the part no pricing page meters:</span>
+8 branches * 12 tool calls = <span class="c-out">96 calls</span>  <span class="c-cm"># against a 50/min partner quota</span></pre>
 
-    <div class="callout warn">
-      <p>主导反模式：在一个没有外部检查的任务上，用 LLM 自评部署树搜索。你付出 30 倍推理成本去探索一个你无法导航的空间，而选择器自信地返回一个错误叶子。在加分支之前，先证明你有一个有区分度的打分器。架构放大信号；它无法制造信号。</p>
-    </div>
+    <p>两种读法。第一种令人鼓舞：<strong>在一条长轨迹的后段分叉，在 token 上很便宜</strong>，因为贵的那部分已经被缓存，而各分支只在一小截尾巴上有差异。一个把 best-of-N 按「整个上下文乘以 8」来定价的团队，把自己劝退了一件只花四毛钱的事。请把分叉点保持在不可逆边界允许的最晚处，让前缀去干活；而让缓存真的命中、而不是指望它命中，靠的是<a class="xref" href="/zh/concepts/cache-affinity">缓存亲和性</a>。</p>
+
+    <p>第二种读法才是引发事故的那一种。上面那笔计算里，没有一项是真正的约束。八个分支每个发十来次工具调用，就是九十六次调用，成簇地打过去，撞上的是某个从没同意过你搜索预算的人设的配额。你自己的限流器是容易的那一半；而一个合作方 API 在分支一到四成功之后，给分支五返回 429，会让你在一堆「因为与质量无关的原因而失败」的候选之间做选择。请先按工具调用、再按 token 来给搜索做预算，把并发度压在这条路径上最紧的外部配额之下，并把「死在 429 上的分支」当成缺失、而不是当成差——<a class="xref" href="/zh/deep-dives/multi-agent-systems/the-fan-out-tax">扇出税</a>为并行智能体所作的这项区分，原样适用于同一个智能体的并行分支。</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 4</div>
-    <h3>何时动用搜索——何时不要。</h3>
+    <h3>给一条轨迹打分，往往需要动手，而这正是麻烦所在。</h3>
 
-    <p><strong>在以下情况使用：</strong>任务有可校验或可清晰区分的答案（竞赛数学、带测试的代码、约束满足、规划/谜题）；单趟准确率是瓶颈且你已度量过；延迟与成本预算能吸收 5–30 倍乘数；正确答案的价值远超推理成本。</p>
+    <p>打分信号的层级依然成立，而且依然是给质量封顶的那个东西：有真值验证器的地方正是搜索大放异彩之处；一份具体的程序化评分细则尚可；LLM 自评既弱且有偏，而且恰恰偏在「当初促使你上搜索」的那些难例上；而只要众数样本是错的，多数投票就会放大系统性偏差。一般性表述见<a class="xref" href="/zh/concepts/generator-verifier-gap">生成器—验证器鸿沟</a>。</p>
 
-    <p><strong>在以下情况避免：</strong>输出开放式且无有区分度的打分器（自由写作、建议）——分支只是采样更多不可校验的文本；任务对延迟敏感或高 QPS——成本乘数承受不起；更便宜的模式已达标。在引入树搜索前，务必先用尽 ReAct 和一个有校验器支撑的反思循环；它是本节最重的模式，也最容易被部署在不见效之处。</p>
+    <p>但智能体多出一种推理场景没有的失败。在一道推理题上，验证器既便宜又无副作用：跑测试、验算式子。而在一条轨迹上，信息量最大的验证器常常就是<em>那个作用本身</em>——工单解决了吗、迁移生效了吗、客户回信了吗。你没法在不越过「你本想在其之前搜索」的那条边界的前提下去评估它。完整论述见<a class="xref" href="/zh/deep-dives/evaluating-agents/when-the-check-has-to-act">当检查本身必须动手</a>；对搜索而言，后果是你的打分器通常评的是一个<em>计划</em>而不是一个结果，比推理文献里那些验证器离真值又远了一步，因而也比那些论文里的数字所暗示的更弱。</p>
+
+    <p>在轨迹上真正管用的有三样，按强度排序。</p>
+
+    <ul>
+      <li><strong>给预览打分，不要给文章打分。</strong>如果你照第 2 步建了 dry run，你就有了一个真正的验证器：那份 diff。比较八份被提议的 diff，是一个比「比较八段关于各分支打算做什么的说明」好得多的辨别问题。</li>
+      <li><strong>按约束满足给前缀打分。</strong>这个分支有没有待在许可的工具集之内、有没有尊重截止预算、有没有把写入次数压在上限之下、有没有避开一个需要审批的工具？这些既便宜、又程序化、又有区分力，而且能在任何基于模型的判断之前就把子树剪掉。它们恰好也是<a class="xref" href="/zh/operations/evaluation-and-observability/scope-conformance-evals">范围符合度评测</a>本来就要你采集的那些信号。</li>
+      <li><strong>给轨迹的形状打分。</strong>反复出现的完全相同的工具调用、一次工具报错之后原样重发的同一个调用、上下文在变长而没有新信息进来——这些与失败的相关性足以用来剪枝，而且计算起来不花钱。其中最常见的那一种叫<a class="xref" href="/zh/concepts/retry-amplification">重试放大</a>。</li>
+    </ul>
+
+    <p>还要把面向用户的那项区分摆正。Best-of-N 抬高的是 <a class="xref" href="/zh/concepts/pass-at-k">pass@k</a>；而用户收到的是一个答案，那是 pass@1。如果你的选择器分不出这八个谁更好，你买到的是一个够不着的更高上限；而在智能体上，你还没法便宜地把轨迹重跑一遍去弄清当初哪个是对的。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>共享状态的分支不是分支。</h3>
+
+    <p>误差独立性是一切集成收益背后的机制，而在推理链上，独立性大体是免费的：各采各的样，各有各的上下文。轨迹共享的东西比你打算让它共享的多。如果你的分支写进同一份智能体记忆、同一个检索缓存、同一个草稿文件或者同一份会话存储，分支一的错误就成了分支二的前提，而你花 8 倍价钱买来的多样性，就悄悄塌成了「同一个意见采样八次」。</p>
+
+<pre class="trace standalone"><span class="c-out">shared across branches, usually by accident:
+  agent memory / notes store      branch 1 writes, branch 2 reads it as fact
+  retrieval cache                 a bad query result is served to all eight
+  scratch workspace / temp files   last writer wins; nobody notices
+  external state the tools read   branch 3's write changes branch 4's world</span>
+<span class="c-err">  all four turn an ensemble into one sample, at full price</span></pre>
+
+    <p>修法是做作用域隔离，不是靠自觉：给每个分支自己的记忆作用域和自己的工作区，并让那份共享的只读存储在搜索期间真的只读。机制见<a class="xref" href="/zh/deep-dives/memory-and-context/memory-scopes-and-tenancy">记忆作用域与多租户</a>。如果两个分支确实必须写同一个地方，你就进入了<a class="xref" href="/zh/deep-dives/multi-agent-systems/parallel-writes-and-silent-merges">并行写入与静默合并</a>的地界——在那里，失败不是一个冲突报错，而是一个看起来很合理、却没有人选择过的合并后状态。</p>
+
+    <p>同一套作用域隔离还会顺带把搜索的另一半白送给你：一条被持久化的、每分支独立的轨迹，就是一条<a class="xref" href="/zh/operations/agentops/durable-state-and-resumability">可恢复</a>的轨迹，于是一个分支可以在边界处挂起、拿给人看，然后要么提交、要么丢弃。那就是把<a class="xref" href="/zh/playbooks/agent-ux-and-human-interaction/rewind-and-branching-ux">回退与分支</a>做成一项产品功能、而不是一项内部优化；而这往往才是工程该花的地方：一个人在两份预览 diff 之间做选择，是比第 4 步里任何东西都强得多的打分器。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>那道阶梯，以及什么时候不该往上爬。</h3>
+
+    <p><strong>该用搜索的时候：</strong>分叉点落在一条真正的不可逆边界之前，而紧随其后的那一步做错了代价昂贵；你能预览或沙箱化那个作用，使得一个有区分力的打分器确实存在；前缀被缓存着，于是倍数落在输出上而不是落在所有东西上；而且这条路径上最紧的那个外部配额吃得下这份并发。</p>
+
+    <p><strong>该躲开的时候：</strong>轨迹已经写过东西，而你没有补偿动作——此时分叉产出的是若干个真实结果，和一个你撤不回来的选择；唯一可用的打分器是一个在没有任何外部检查的情况下给自己的计划打分的模型；任务对延迟敏感，因为分支只在挂钟上是并行的、直到它们在同一个配额后面排起队；或者人类本来就会复核输出——那你是在掏钱改进一个已经被监督着的环节。</p>
+
+    <p>务实的次序依旧是：先在最晚的安全分叉点上用 best-of-N，因为它加起来不费事、天然并行，而且通常拿走大部分收益。只在答案空间小且离散的地方加上自洽性。只有当「部分状态打分 + 回溯」能被证明胜过独立采样时，才伸手去拿树搜索或图搜索——而在任何带写入的轨迹上，这种情形比在推理题上更罕见，因为回溯恰恰是一次写入拿走的那样东西。</p>
+
+    <p>诚实的取舍，为智能体重述一遍：<strong>搜索买到的是「对一条运气不好的单一轨迹」的稳健性，所付的倍数大头落在输出 token 与外部配额上，而且它只在轨迹里你还能扔掉的那一段上可用。</strong>配上一个可预览的作用和一段被缓存的前缀，它是清单上最便宜的可靠性杠杆之一。而越过第一次没有补偿的写入之后，再多的搜索预算什么都买不到。</p>
 
     <div class="callout tip">
-      <p>务实阶梯：从 best-of-N 开始（极易加入、极易并行，常占收益的 80%）。仅对小型离散答案空间转向自一致性。把完整 ToT/GoT 留给那些部分状态打分与回溯能明确优于独立采样的问题——那是真实工作负载中的少数。</p>
+      <p><strong>一小时版本。</strong>取你最常见的十条轨迹，给其中每个工具调用标上可重放或不可重放。最后一个可重放的步骤就是你的分叉点；量一量轨迹里有多少落在它之前。如果答案是「几乎没有」，那就别再读 beam 宽度了，去给那个造出边界的工具加一个预览或 dry-run 模式——这一处改动的价值高过任何搜索结构，因为正是它让搜索这件事一开始就合法。然后把分支并发度压在这条路径上最紧的合作方配额之下，并把「被 429 杀掉的分支」与「得分低的分支」分开记录。</p>
     </div>
-
-    <p>诚实的权衡：<strong>搜索以乘性推理成本买入对抗不走运单一轨迹的鲁棒性，其见效严格与你的打分器有多好成正比。</strong>有真相校验器时它是可用的最强杠杆之一；没有时它是自信地犯错的最昂贵方式。</p>
   </div>
 </section>

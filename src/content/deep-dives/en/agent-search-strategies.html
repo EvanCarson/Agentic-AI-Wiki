@@ -1,74 +1,122 @@
 <section class="phase">
   <div class="phase-num">D5</div>
   <div class="week">Deep Dive · Architectures &amp; Patterns</div>
-  <h2>Search strategies — branching over trajectories.</h2>
-  <p class="goal">When a single trajectory is too fragile, you explore several and select the best. Best-of-N, self-consistency, tree-of-thought and graph-of-thought are points on one spectrum: spend more inference compute to widen the search, then pay a selector to pick. This essay covers the spectrum, the multiplicative cost, and the load-bearing dependency on a usable scoring signal.</p>
+  <h2>Search over agent trajectories is gated by irreversibility, not by your scorer.</h2>
+  <p class="goal">The reasoning-search literature assumes a candidate you can throw away; an agent branch that already sent the email is not a candidate, it is an outcome. That single difference reorders everything: you can only branch over the replayable prefix of a trajectory, so the engineering question is where that prefix ends — and the usual advice to "get a good scorer first" is necessary, insufficient, and second in line. The cost model inverts too: with a cached shared prefix the token multiplier is far smaller than it looks, while the tool-call and quota multiplier is the one that takes down a third-party API.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>The unifying idea: generate candidates, then select.</h3>
+    <h3>The same spectrum, a different object.</h3>
 
-    <p>Single-trajectory patterns (ReAct, plan-and-execute) commit to one path. If an early step is wrong, the whole run is wrong. Search patterns hedge by exploring multiple paths and choosing among them. Every search method answers three questions: <em>how do we branch</em> (sample N independent answers, or expand a tree of partial states), <em>how do we score</em> a node or a finished candidate, and <em>how do we select</em> the winner. Get the scoring wrong and the whole family collapses — that is the recurring theme.</p>
+    <p>Every search method answers three questions: how to branch, how to score, how to select. Best-of-N samples independent attempts and keeps the best. Self-consistency votes over a small discrete answer space. Tree-of-thought expands partial states with backtracking. Graph-of-thought generalises the tree to a DAG so partial results can be merged. That spectrum is treated properly on the reasoning side — <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/inference-time-scaling">inference-time scaling</a> for the compute curve, <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/tree-and-graph-of-thought">tree and graph of thought</a> for the structures, <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/verifier-guided-search">verifier-guided search</a> for the scoring — and this page does not repeat it.</p>
 
-    <ul>
-      <li><strong>Best-of-N / rejection sampling.</strong> Generate N independent attempts, score each, return the best. No structure shared between attempts. Embarrassingly parallel.</li>
-      <li><strong>Self-consistency.</strong> Sample N chains of thought, take the majority answer. The "scorer" is a vote — works only when the answer space is small and discrete (final numeric answer, label).</li>
-      <li><strong>Tree-of-thought (ToT).</strong> Decompose the problem into steps; at each step generate several candidate continuations, score partial states, and search (BFS/DFS/beam) with backtracking. Spends compute where the problem is hard.</li>
-      <li><strong>Graph-of-thought (GoT).</strong> Generalizes the tree to a DAG: thoughts can be merged and refined, not only branched. Powerful for problems where partial solutions should be combined; the most engineering-heavy.</li>
-    </ul>
+    <p>What this page is about is what happens to all four when the thing being branched is an <em>agent trajectory</em>: a sequence that interleaves model turns with tool calls that read and write real systems. A reasoning chain is a string. A trajectory is a string plus a trail of effects on the world. Discarding the string is free. Discarding the effects is a project.</p>
+
+<pre class="standalone"># the same branch, two objects
+reasoning branch   tokens generated, tokens discarded          cost: tokens
+agent branch       tokens + 4 reads + 1 write + a webhook      cost: tokens,
+                                                                     quota,
+                                                                     and a row
+                                                                     in someone
+                                                                     else's DB</pre>
+
+    <p>That is why the first design question is not "which structure" but "how far into this trajectory can I still fork." Everything else in this essay follows from the answer.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>The shape of a tree search.</h3>
+    <h3>Find the irreversibility boundary; search lives strictly before it.</h3>
 
-<pre class="standalone"><span class="c-cm"># Tree-of-thought, beam search variant</span>
-frontier = [<span class="c-fn">root</span>(task)]
-<span class="c-kw">for</span> depth <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_DEPTH):
-    candidates = []
-    <span class="c-kw">for</span> node <span class="c-kw">in</span> frontier:
-        <span class="c-kw">for</span> thought <span class="c-kw">in</span> generator.<span class="c-fn">expand</span>(node, k=BRANCH):
-            child = node.<span class="c-fn">extend</span>(thought)
-            child.score = <span class="c-fn">evaluate</span>(child)     <span class="c-cm"># the load-bearing call</span>
-            candidates.<span class="c-fn">append</span>(child)
-    frontier = <span class="c-fn">top_k</span>(candidates, BEAM_WIDTH)  <span class="c-cm"># prune; backtrack implicit</span>
-    <span class="c-kw">if</span> <span class="c-fn">any</span>(c.is_solution <span class="c-kw">for</span> c <span class="c-kw">in</span> frontier):
-        <span class="c-kw">break</span>
-<span class="c-kw">return</span> <span class="c-fn">best</span>(frontier)</pre>
+    <p>Walk a trajectory and mark each tool call as replayable or not. A read against a stable source is replayable. A read against a source that charges per query is replayable but metered. A write with an idempotency key is replayable <em>once the key is fixed</em>, which is a stronger statement than it sounds and the reason <a class="xref" href="/operations/agentops/idempotency-and-retries">idempotency and retries</a> is load-bearing here. A write without one, a notification, a payment, an external state transition — not replayable, and the trajectory's branching factor collapses to one the moment it executes.</p>
 
-    <p>Note the cost: model calls scale as roughly <code class="inline">BRANCH × BEAM_WIDTH × MAX_DEPTH</code>, and each node also pays an <code class="inline">evaluate()</code> call. A modest tree (branch 3, beam 3, depth 4) is on the order of dozens of model calls for one answer. This is not a tweak; it is a different cost regime.</p>
+<pre class="trace standalone"><span class="c-out">t0  search_tickets(q)            replayable          <- branch freely
+t1  read_customer(id)            replayable          <- branch freely
+t2  draft_reply(...)             replayable          <- branch freely
+t3  post_reply(ticket, body)     NOT replayable      <- boundary
+t4  close_ticket(id)             NOT replayable</span>
+<span class="c-err">     anything after t3 is one trajectory, whatever your search budget says</span></pre>
+
+    <p>Three consequences, in increasing order of how often they are missed.</p>
+
+    <p>First, <strong>search is a prefix technique.</strong> Fork early and converge before the boundary, or do not fork. A tree search that discovers at depth six that it needed a different action at depth two has nothing to back up to if depth three wrote something.</p>
+
+    <p>Second, <strong>you can move the boundary, and that is usually the higher-value engineering.</strong> A dry-run mode, a preview that computes the effect without committing it, or a sandboxed copy of the target system converts a non-replayable call into a replayable one and buys back the whole subtree below it — see <a class="xref" href="/concepts/dry-run-and-preview">dry run and preview</a>. Teams reach for a bigger beam width when the cheaper win is a <code class="inline">commit: false</code> parameter on one tool.</p>
+
+    <p>Third, <strong>the boundary is where your search budget should be spent, not spread evenly.</strong> The value of an extra candidate is proportional to how irreversible the next step is. Branching three ways on a draft that a human will review is spending money to improve something already covered by review; branching three ways on the one call that moves money, then selecting, is the same spend aimed at the step with no second chance. <a class="xref" href="/concepts/blast-radius">Blast radius</a> is the right index for that allocation.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>The scoring signal decides whether any of this works.</h3>
+    <h3>The token multiplier is smaller than you think; the quota multiplier is larger.</h3>
 
-    <p>Every search method's quality is capped by the quality of its evaluator. The hierarchy of signals, best to worst:</p>
+    <p>The folk cost model for best-of-N is "N times everything." With prompt caching that is wrong in a way that changes decisions. Branches off a common prefix share that prefix, and a shared prefix is the single most cacheable object in an agent prompt. On Claude Opus 5.6, whose published December 2026 rates are $4 per million input tokens, $20 per million output and $0.20 per million for a cache hit, the arithmetic for eight branches off a 60,000-token trajectory prefix looks like this.</p>
 
-    <ul>
-      <li><strong>Ground-truth verifier</strong> (tests pass, equation balances, tool succeeds). Search shines here — it is parallel hypothesis testing against an oracle. This is where ToT/best-of-N give their largest, most reliable gains.</li>
-      <li><strong>Structured rubric / programmatic heuristic.</strong> Decent when the rubric is concrete and discriminative.</li>
-      <li><strong>LLM-as-judge self-evaluation.</strong> Weak and biased. The judge often cannot rank candidates better than chance on the hard cases that motivated search in the first place. Best-of-N over a bad judge just finds the answer the judge is most confident about, not the correct one.</li>
-      <li><strong>Majority vote (self-consistency).</strong> Works only when the correct answer is the modal sample. Fails when the model is systematically biased toward a wrong answer — voting amplifies the bias.</li>
-    </ul>
+<pre class="standalone"><span class="c-cm"># 8 branches, 60k shared prefix, 2k of new output each, Opus 5.6, Dec 2026</span>
+<span class="c-cm"># naive model: 8x the whole prompt</span>
+8 * 60_000 * 4.00 / 1e6   = <span class="c-out">$1.920</span>
+<span class="c-cm"># actual: prefix is a cache read per branch, output is the only full-price part</span>
+8 * 60_000 * 0.20 / 1e6   = <span class="c-out">$0.096</span>
+8 *  2_000 * 20.0 / 1e6   = <span class="c-out">$0.320</span>
+                   total  = <span class="c-out">$0.416</span>   <span class="c-cm"># 4.6x less than the naive estimate</span>
+<span class="c-cm"># and the part no pricing page meters:</span>
+8 branches * 12 tool calls = <span class="c-out">96 calls</span>  <span class="c-cm"># against a 50/min partner quota</span></pre>
 
-    <div class="callout warn">
-      <p>The dominant anti-pattern: deploying tree search with an LLM self-evaluator on a task with no external check. You pay 30x the inference cost to explore a space you cannot navigate, and the selector confidently returns a wrong leaf. Before adding branching, prove you have a discriminative scorer. Architecture amplifies a signal; it cannot manufacture one.</p>
-    </div>
+    <p>Two readings. The first is encouraging: <strong>branching late in a long trajectory is cheap in tokens</strong>, because the expensive part is already cached and the branches only differ in a short tail. A team that priced best-of-N as 8× its whole context talked itself out of something that costs forty cents. Keep the branch point as late as the irreversibility boundary allows and the prefix does the work; <a class="xref" href="/concepts/cache-affinity">cache affinity</a> is what makes the cache hit happen rather than hoping.</p>
+
+    <p>The second is the one that causes incidents. Nothing in that calculation is the real constraint. Eight branches each making a dozen tool calls is ninety-six calls, arriving in a burst, against quotas set by someone who never agreed to your search budget. Your own rate limiter is the easy half; a partner API returning 429 to branch five while branches one through four succeeded leaves you selecting among candidates that failed for reasons unrelated to quality. Budget search in tool calls first and tokens second, cap concurrency below the tightest external quota on the path, and treat a branch that died on a 429 as missing rather than as bad — the distinction that <a class="xref" href="/deep-dives/multi-agent-systems/the-fan-out-tax">the fan-out tax</a> makes for parallel agents applies identically to parallel branches of one.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 4</div>
-    <h3>When to reach for search — and when not.</h3>
+    <h3>Scoring a trajectory often requires acting, which is the problem.</h3>
 
-    <p><strong>Use it when:</strong> the task has a verifiable or sharply discriminable answer (competitive math, code with tests, constraint satisfaction, planning/puzzles); single-pass accuracy is the bottleneck and you have measured it; latency and cost budgets can absorb a 5–30x multiplier; the value of a correct answer dwarfs the inference cost.</p>
+    <p>The scorer hierarchy holds, and it is still the thing that caps quality: a ground-truth verifier is where search shines, a concrete programmatic rubric is serviceable, an LLM self-evaluation is weak and biased precisely on the hard cases that motivated search, and a majority vote amplifies systematic bias whenever the modal sample is wrong. The <a class="xref" href="/concepts/generator-verifier-gap">generator-verifier gap</a> is the general statement.</p>
 
-    <p><strong>Avoid it when:</strong> outputs are open-ended with no discriminative scorer (free-form writing, advice) — branching just samples more unverifiable text; the task is latency-sensitive or high-QPS — the cost multiplier is unaffordable; a cheaper pattern already clears the quality bar. Always exhaust ReAct and a verifier-backed reflection loop before introducing tree search; it is the heaviest pattern in this section and the easiest to deploy where it does not pay.</p>
+    <p>But agents add a failure the reasoning case does not have. On a reasoning problem, the verifier is cheap and side-effect-free: run the tests, check the equation. On a trajectory, the most informative verifier is frequently <em>the effect itself</em> — did the ticket get resolved, did the migration apply, did the customer reply. You cannot evaluate that without crossing the boundary you were trying to search before. <a class="xref" href="/deep-dives/evaluating-agents/when-the-check-has-to-act">When the check has to act</a> is the full treatment; the consequence for search is that your scorer is usually evaluating a <em>plan</em> rather than an outcome, one step further from ground truth than the reasoning literature's verifiers, and therefore weaker than the numbers in those papers imply.</p>
+
+    <p>Three things actually work on trajectories, in order of strength.</p>
+
+    <ul>
+      <li><strong>Score the preview, not the prose.</strong> If you built the dry run from Step 2, you have a real verifier: the diff. Comparing eight proposed diffs is a far better discrimination problem than comparing eight explanations of what each branch intends to do.</li>
+      <li><strong>Score the prefix on constraint satisfaction.</strong> Did the branch stay inside the permitted tool set, respect the deadline budget, keep the write count under the cap, avoid a tool that requires approval? These are cheap, programmatic and discriminative, and they prune the subtree before any model-based judgement is needed. They are also exactly the signals <a class="xref" href="/operations/evaluation-and-observability/scope-conformance-evals">scope conformance</a> already asks you to collect.</li>
+      <li><strong>Score the trajectory shape.</strong> Repeated identical tool calls, a tool error followed by the same call unchanged, a growing context with no new information — these correlate with failure well enough to prune on and cost nothing to compute. <a class="xref" href="/concepts/retry-amplification">Retry amplification</a> names the most common of them.</li>
+    </ul>
+
+    <p>And keep the user-facing distinction straight. Best-of-N raises <a class="xref" href="/concepts/pass-at-k">pass@k</a>; a user receives one answer, which is pass@1. If your selector cannot tell the eight apart, you have bought a higher ceiling you cannot reach, and on an agent you cannot cheaply re-run the trajectory to find out which one was right.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Branches that share state are not branches.</h3>
+
+    <p>Error independence is the mechanism behind every ensemble gain, and on reasoning chains independence is roughly free: separate samples, separate contexts. Trajectories share more than you intend. If your branches write to the same agent memory, the same retrieval cache, the same scratch file or the same conversation store, branch one's mistake becomes branch two's premise, and the diversity you were paying 8× for quietly collapses to one opinion sampled eight times.</p>
+
+<pre class="trace standalone"><span class="c-out">shared across branches, usually by accident:
+  agent memory / notes store      branch 1 writes, branch 2 reads it as fact
+  retrieval cache                 a bad query result is served to all eight
+  scratch workspace / temp files   last writer wins; nobody notices
+  external state the tools read   branch 3's write changes branch 4's world</span>
+<span class="c-err">  all four turn an ensemble into one sample, at full price</span></pre>
+
+    <p>The fix is scoping, not discipline: give each branch its own memory scope and its own workspace, and make the shared read-only store genuinely read-only for the duration of the search. <a class="xref" href="/deep-dives/memory-and-context/memory-scopes-and-tenancy">Memory scopes and tenancy</a> has the mechanics. Where two branches genuinely must write the same place, you are in the territory of <a class="xref" href="/deep-dives/multi-agent-systems/parallel-writes-and-silent-merges">parallel writes and silent merges</a>, where the failure is not a conflict error but a plausible-looking merged state nobody chose.</p>
+
+    <p>The same scoping gives you the other half of search for free: a persisted per-branch trajectory is a <a class="xref" href="/operations/agentops/durable-state-and-resumability">resumable</a> one, so a branch can be suspended at the boundary, shown to a human, and either committed or dropped. That is <a class="xref" href="/playbooks/agent-ux-and-human-interaction/rewind-and-branching-ux">rewind and branching</a> as a product feature rather than an internal optimisation, and it is often the better place to spend the engineering: a human selecting between two previewed diffs is a far stronger scorer than anything in Step 4.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>The ladder, and when not to climb it.</h3>
+
+    <p><strong>Use search when</strong> the branch point sits before a genuine irreversibility boundary and the step after it is expensive to get wrong; you can preview or sandbox the effect so a discriminative scorer exists; the prefix is cached so the multiplier lands on output rather than on everything; and the tightest external quota on the path can absorb the concurrency.</p>
+
+    <p><strong>Avoid it when</strong> the trajectory has already written and you have no compensating action — branching now produces several real outcomes and a choice you cannot unmake; the only available scorer is a model grading its own plan with no external check; the task is latency-sensitive, since branches are parallel in wall-clock only until they queue behind a shared quota; or a human already reviews the output, in which case you are paying to improve a step that is already supervised.</p>
+
+    <p>The pragmatic order remains: start with best-of-N at the latest safe branch point, because it is trivial to add, embarrassingly parallel and usually most of the gain. Add self-consistency only where the answer space is small and discrete. Reach for tree or graph search only when partial-state scoring plus backtracking demonstrably beats independent samples — which, on trajectories with any write in them, is rarer than on reasoning problems, because backtracking is the thing a write takes away.</p>
+
+    <p>The honest trade-off, restated for agents: <strong>search buys robustness against an unlucky single trajectory, at a multiplier that falls mostly on output tokens and external quota, and it is available only on the part of the trajectory you can still throw away.</strong> With a previewable effect and a cached prefix it is one of the cheapest reliability levers on the list. Past the first uncompensated write, no search budget buys anything at all.</p>
 
     <div class="callout tip">
-      <p>Pragmatic ladder: start with best-of-N (trivial to add, embarrassingly parallel, often 80% of the gain). Move to self-consistency only for small discrete answer spaces. Reserve full ToT/GoT for problems where partial-state scoring and backtracking demonstrably beat independent samples — that is a minority of real workloads.</p>
+      <p><strong>The one-hour version.</strong> Take your ten most common trajectories and mark, for each tool call, replayable or not. The last replayable step is your branch point; measure how much of the trajectory sits before it. If the answer is "almost none," stop reading about beam widths and go add a preview or dry-run mode to the one tool that creates the boundary — that single change is worth more than any search structure, because it is what makes search legal in the first place. Then cap branch concurrency below the tightest partner quota on the path, and log 429-killed branches separately from low-scoring ones.</p>
     </div>
-
-    <p>The honest tradeoff: <strong>search buys robustness against unlucky single trajectories at a multiplicative inference cost, and it pays off strictly in proportion to how good your scorer is.</strong> With a ground-truth verifier it is one of the strongest levers available; without one it is the most expensive way to be confidently wrong.</p>
   </div>
 </section>
