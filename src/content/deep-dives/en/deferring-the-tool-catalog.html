@@ -1,0 +1,111 @@
+<section class="phase">
+  <div class="phase-num">K19</div>
+  <div class="week">Deep Dive · Tool &amp; Capability Design</div>
+  <h2>Deferring the tool catalog turns your tool descriptions into a retrieval index, and a miss returns an empty array rather than an error.</h2>
+  <p class="goal">The headline number for deferred tool loading — over 85% fewer tokens — is measured against a catalog nobody cached, and prompt caching already removed most of that bill: on Claude Opus 5.6 a 55,000-token catalog costs about 1.1 cents a turn to read from a warm cache, less than one-twentieth of a single long response. What deferral actually buys is context headroom and tool-selection accuracy above 30–50 tools, and the price is that the catalog becomes a search index whose documents are your tool names, descriptions and argument descriptions. Measure retrieval recall on your own task set before you measure anything else.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>What <code class="inline">defer_loading</code> moves, and what it leaves exactly where it was.</h3>
+
+    <p>Anthropic's tool search tool, documented as stable on the Claude API as of December 2026 and available on Claude 4.5 and later models, works by marking tools <code class="inline">defer_loading: true</code>. A deferred tool is excluded from the system-prompt prefix. Claude sees only the search tool plus whatever you left non-deferred; when it needs more, it issues a search, the API returns up to five <code class="inline">tool_reference</code> blocks, and those are expanded into full definitions inline in the conversation.</p>
+
+    <p>The sentence in the documentation that changes how you think about this is the one about the request body: <em>you still send every tool's full definition in the <code class="inline">tools</code> array on every request, including the deferred ones.</em> The API needs them server-side to run the search. So the wire payload does not shrink at all. The billed prefix does, because an unloaded definition is not an input token, and the context window does, which is the headline.</p>
+
+<pre class="standalone"><span class="c-cm"># what changes and what does not, per request</span>
+bytes uploaded        <span class="c-out">unchanged</span>   <span class="c-cm"># every definition, deferred or not</span>
+input tokens billed   <span class="c-out">smaller</span>     <span class="c-cm"># only loaded definitions count</span>
+context occupied      <span class="c-out">smaller</span>     <span class="c-cm"># the published ~95% headroom claim</span>
+round trips           <span class="c-out">+1</span>          <span class="c-cm"># the search turn, before the first tool call</span></pre>
+
+    <p>Two concrete baselines from Anthropic's own material. The documentation puts a five-server setup — GitHub, Slack, Sentry, Grafana and Splunk — at roughly 55,000 tokens of definitions before Claude does any work. The engineering write-up uses a 50-plus-tool configuration at about 77,000 tokens and reports roughly 8,700 after deferral: about 500 tokens of search tool and non-deferred tools, plus about 3,000 for the three to five tools actually discovered. Anthropic's internal setup, before optimisation, reached 134,000 tokens of tool definitions. Those are the numbers the 85% is computed from.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The token bill it removes is the one prompt caching already removed.</h3>
+
+    <p>Tool definitions are the most cacheable thing in an agent prompt. They sit at the front, they do not change between turns, and <a class="xref" href="/concepts/prompt-caching">prompt caching</a> is priced to reward exactly that shape. Run the arithmetic on Claude Opus 5.6, whose published December 2026 rates are $4 per million input tokens, $8 per million for a one-hour cache write and $0.20 per million for a cache hit, and the case for deferral-as-cost-control mostly evaporates.</p>
+
+<pre class="standalone"><span class="c-cm"># 55,000 tokens of tool definitions, Claude Opus 5.6, Dec 2026 list prices</span>
+<span class="c-cm"># uncached, every turn</span>
+55_000 * 4.00 / 1e6   = <span class="c-out">$0.220 per turn</span>   -> 40 turns = <span class="c-out">$8.80</span>
+<span class="c-cm"># cached once at the 1h rate, then read</span>
+55_000 * 8.00 / 1e6   = <span class="c-out">$0.440 once</span>
+55_000 * 0.20 / 1e6   = <span class="c-out">$0.011 per turn</span>   -> 40 turns = <span class="c-out">$0.88</span>
+<span class="c-cm"># deferred: ~3,500 tokens resident after discovery</span>
+ 3_500 * 0.20 / 1e6   = <span class="c-out">$0.0007 per turn</span>  -> 40 turns = <span class="c-out">$0.47</span>
+<span class="c-cm"># for scale: one 15,000-token response at $20/MTok</span>
+15_000 * 20.0 / 1e6   = <span class="c-out">$0.300</span></pre>
+
+    <p>Against an uncached baseline, deferral removes $8.33 of a $8.80 line and the 85% figure is honest. Against a cached baseline it removes about 41 cents across forty turns — less than a cent and a half per turn, and less than one and a half long responses. If your agent is a long-lived session with a stable catalog and a warm cache, <strong>deferral is not a cost optimisation; it is a context optimisation that happens to be cheap.</strong> If your traffic is one-shot requests on cold prefixes, the uncached row is your row and the saving is real.</p>
+
+    <div class="callout warn">
+      <p>One mechanical consequence to check before you plan around caching: a tool carrying <code class="inline">defer_loading: true</code> cannot also carry <code class="inline">cache_control</code>, and the API returns a 400 if it does. The breakpoint goes on a non-deferred tool. Discovered tools arrive as <code class="inline">tool_reference</code> blocks appended inline in the conversation, not prepended to the system prefix, so a discovery extends the cached region rather than invalidating it — which is the good news, and the reason the usual "this feature fights your cache" worry does not apply here.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>What you are actually buying is selection accuracy, and the premium is shrinking.</h3>
+
+    <p>The documentation states the real failure mode plainly: Claude's ability to pick the right tool degrades once you exceed 30 to 50 available tools. That is a number worth holding onto, because it is well below the point at which anyone notices a token problem. A team aggregating four MCP servers crosses 50 tools long before it crosses 10,000 tokens of definitions.</p>
+
+    <p>Anthropic's reported MCP-evaluation deltas with tool search enabled are the most useful figures published on the feature, and the interesting thing about them is the trend rather than either value.</p>
+
+<pre class="trace standalone"><span class="c-out">Opus 4     49.0%  ->  74.0%     +25.0 points
+Opus 4.5   79.5%  ->  88.1%      +8.6 points</span></pre>
+
+    <p>The weaker model gains three times as much. That is what you would expect if the mechanism is "remove distractors from a crowded context", and it has a planning consequence: a pilot run on last year's model will overstate what the feature does for the model you are about to ship on, and a pilot on the strongest model you have will understate how much the catalog is costing a cheaper model you later route to. If you run <a class="xref" href="/concepts/model-routing">model routing</a>, measure the accuracy delta separately per tier; it is not a constant.</p>
+
+    <p>The context headroom is the part that does not shrink with model quality. Reclaiming roughly 95% of a 55,000-token catalog is 52,000 tokens back for conversation history, retrieved documents and tool results — which is the budget that actually runs out in a long agent loop. See <a class="xref" href="/deep-dives/memory-and-context/context-budgeting">context budgeting</a> for where that space goes, and <a class="xref" href="/operations/agentops/mcp-context-overload">MCP context overload</a> for the operational version of the same squeeze.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Your descriptions are now a retrieval index, and a recall failure is silent.</h3>
+
+    <p>This is the load-bearing change and the one that is easy to miss, because nothing in the API surface announces it. Both built-in variants search <strong>tool names, descriptions, argument names and argument descriptions</strong> — nothing else. The regex variant (<code class="inline">tool_search_tool_regex_20251119</code>) has Claude write Python <code class="inline">re.search</code> patterns, case-insensitive, capped at 200 characters. The BM25 variant (<code class="inline">tool_search_tool_bm25_20251119</code>) takes natural-language queries up to 500 characters. Either way, your catalog has stopped being a list the model reads and started being a corpus the model queries.</p>
+
+    <p>A tool whose description is <code class="inline">"Gets the stock price for a ticker."</code> was previously merely hard to choose between near neighbours. Deferred, it is <em>unreachable</em> for any query phrased the way a user would phrase it. And the failure does not raise: a search that matches nothing returns a <code class="inline">tool_search_tool_search_result</code> with an empty <code class="inline">tool_references</code> array, not an error. Downstream, that reads as Claude deciding the task needs no tool.</p>
+
+<pre class="trace standalone"><span class="c-err">symptom:  "the agent just answers from memory instead of calling the API"
+cause:    search returned []; nothing in the catalog matched the query
+evidence: server_tool_use block with a pattern, then an empty
+          tool_references array, then a plain text answer</span>
+<span class="c-out">check:    for each task in your eval set, assert that the tool it needs
+          appears in the tool_references of the first search</span></pre>
+
+    <p>So the measurement you owe yourself before enabling this in production is a retrieval metric, not a token count: for each task in your evaluation set, does the correct tool appear in the first search result? The three practices that move that number are the ones the documentation lists and that most catalogs skip — service-prefixed names so one pattern matches a whole group (<code class="inline">github_</code>, <code class="inline">slack_</code>), descriptions carrying the vocabulary users actually use rather than the vocabulary the API reference uses, and a short system-prompt line naming the available categories so Claude knows what is worth searching for. This is the same discipline as <a class="xref" href="/deep-dives/tool-capability-design/tool-discovery-and-docs">tool docs and discoverability</a>, now with a mechanical consequence attached, and it rewards consolidation exactly as <a class="xref" href="/deep-dives/tool-capability-design/tool-granularity">tool granularity</a> argues.</p>
+
+    <div class="callout">
+      <p>If regex and BM25 both underperform on your catalog, the escape hatch is a client-side search tool of your own: return <code class="inline">tool_reference</code> blocks inside an ordinary <code class="inline">tool_result</code>, and the API expands them the same way. That lets you put an embedding retriever or a <a class="xref" href="/deep-dives/retrieval-and-rag/hybrid-search-and-reranking">hybrid search and reranking</a> stack behind tool discovery. Every referenced tool still needs a definition in the top-level <code class="inline">tools</code> array.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Five mechanics that bite on the way in.</h3>
+
+    <ul>
+      <li><strong>At least one tool must stay loaded.</strong> Deferring everything, including the search tool, is a 400: <code class="inline">"At least one tool must have defer_loading=false"</code>. Keep the three to five tools you call on most requests non-deferred, so the common path has no search turn in it.</li>
+      <li><strong>Client toolsets defer as a unit, and not where you expect.</strong> For <code class="inline">computer_toolset_20260801</code> and <code class="inline">browser_toolset_20260801</code>, <code class="inline">defer_loading</code> goes on each member inside the entry's <code class="inline">configs</code>, never on the entry itself — a request that sets it at entry level is rejected — and it must resolve to the same value on every enabled member. Discovery then loads all of them at once. This matters because those toolsets are where the tokens are: declaring the browser toolset with its defaults adds about 6,600 input tokens, and the computer toolset about 4,500.</li>
+      <li><strong>The search turn is a real round trip.</strong> It is not metered as a server tool — there is no tool-search field in <code class="inline">usage.server_tool_use</code> — but it is an extra model turn before the first useful action, and it lands in the part of the latency budget users feel. Discovered tools stay expanded through the rest of the conversation history, so the cost is once per tool, not once per turn.</li>
+      <li><strong>Result count defaults to five.</strong> Claude can raise <code class="inline">limit</code> to anything from 1 to 10,000, and up to 10,000 tools can be deferred per request, but the default return is five. If your catalog has near-duplicates across servers — the situation <a class="xref" href="/deep-dives/mcp/tool-name-collisions-across-servers">tool name collisions</a> describes — five results can be five spellings of the same capability.</li>
+      <li><strong>It is not everywhere.</strong> The feature is unavailable in Claude Managed Agents, and on Amazon Bedrock's <code class="inline">bedrock-runtime</code> path it works through <code class="inline">InvokeModel</code> rather than <code class="inline">Converse</code>. Check before you design a catalog that depends on it.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>The decision rule, and the thing deferral cannot fix.</h3>
+
+    <p>Anthropic's own guidance is a reasonable starting filter: reach for tool search at ten or more tools, at more than 10,000 tokens of definitions, when selection accuracy is visibly dropping, or when you aggregate MCP servers into the hundreds of tools; skip it below ten tools, when every tool is used on every request, or when the whole catalog is under 100 tokens. Add one condition of your own in front of it: <strong>can a 200-character regex or a 500-character natural-language query, written by a model that has not seen your catalog, retrieve the right tool from your names and descriptions?</strong> If the answer is no, fix the catalog first. Deferral applied to an unsearchable catalog converts a context problem you could see into a recall problem you cannot.</p>
+
+    <p>And deferral does not touch the other half of the tool-surface bill. Definitions are the fixed cost; <a class="xref" href="/deep-dives/tool-capability-design/shaping-tool-results">tool results</a> are the variable one, and on a long agent loop results dominate. A catalog trimmed to 8,700 tokens that returns 40,000-token JSON blobs has moved the problem, not solved it — see <a class="xref" href="/deep-dives/mcp/mcp-large-results-and-pagination">large results and pagination</a>. The complementary lever is to stop shipping tools as definitions at all where a procedure would do: <a class="xref" href="/deep-dives/mcp/skills-over-mcp">skills over MCP</a> is the same just-in-time argument applied one layer up, and <a class="xref" href="/operations/agentops/tool-catalog-lifecycle">tool catalog lifecycle</a> is how you keep the corpus from rotting once search depends on it.</p>
+
+    <div class="callout tip">
+      <p><strong>The one-hour version.</strong> Count the tokens in your <code class="inline">tools</code> array with the token-counting endpoint, and count your tools. If you are over 50 tools, enable tool search for the accuracy, not the bill — then immediately build the recall check: take 50 tasks from your evaluation set, run each as a single cold request, and assert that the tool the task needs appears in the first search result. Whatever that number is, it is now your ceiling on agent correctness, and no prompt change will raise it. Fix the three worst descriptions, re-run, and keep the test in <a class="xref" href="/deep-dives/evaluating-agents/eval-driven-development-and-ci">CI</a>.</p>
+    </div>
+  </div>
+</section>

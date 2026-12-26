@@ -1,0 +1,111 @@
+<section class="phase">
+  <div class="phase-num">K19</div>
+  <div class="week">深入解析 · 工具与能力设计</div>
+  <h2>把工具清单改成延迟加载，等于把你的工具描述变成了一个检索索引，而检索不中时返回的是一个空数组，不是一个错误。</h2>
+  <p class="goal">延迟加载工具的那个头条数字——token 少了 85% 以上——是拿一份没人缓存过的工具清单做基线量出来的，而提示词缓存早就把这笔账的大头抹掉了：在 Claude Opus 5.6 上，一份 55,000 token 的清单从热缓存里读出来，每个轮次约合 1.1 美分，不到一次长回复开销的二十分之一。延迟加载真正买到的是上下文余量，以及工具数超过 30 到 50 个之后的选工具准确率；而代价是：这份清单变成了一个检索索引，它的「文档」就是你的工具名、描述和参数描述。在量别的任何东西之前，先在你自己的任务集上量检索召回率。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3><code class="inline">defer_loading</code> 挪动了什么，又把什么原封不动留在了原地。</h3>
+
+    <p>Anthropic 的工具搜索工具，截至 2026 年 12 月在 Claude API 上文档标注为 stable，支持 Claude 4.5 及之后的模型，做法是给工具打上 <code class="inline">defer_loading: true</code>。被延迟的工具不进入系统提示词前缀。Claude 只看得到搜索工具，外加你留着没延迟的那些；当它需要更多工具时就发起一次搜索，API 最多回来五个 <code class="inline">tool_reference</code> 块，这些块会在对话里被就地展开成完整定义。</p>
+
+    <p>文档里真正会改变你思路的，是关于请求体的那句话：<em>每一次请求你仍然要把每个工具的完整定义都放进 <code class="inline">tools</code> 数组里，被延迟的也不例外。</em>API 需要它们才能在服务端跑搜索。所以上行的字节数一点没少。少下去的是被计费的前缀，因为一个没被加载的定义不算输入 token；少下去的还有上下文窗口占用，而这正是那个头条。</p>
+
+<pre class="standalone"><span class="c-cm"># what changes and what does not, per request</span>
+bytes uploaded        <span class="c-out">unchanged</span>   <span class="c-cm"># every definition, deferred or not</span>
+input tokens billed   <span class="c-out">smaller</span>     <span class="c-cm"># only loaded definitions count</span>
+context occupied      <span class="c-out">smaller</span>     <span class="c-cm"># the published ~95% headroom claim</span>
+round trips           <span class="c-out">+1</span>          <span class="c-cm"># the search turn, before the first tool call</span></pre>
+
+    <p>来自 Anthropic 自家材料的两条具体基线。文档把一套五服务器的配置——GitHub、Slack、Sentry、Grafana 和 Splunk——在 Claude 动手干活之前的定义开销算作约 55,000 token。工程文章用的是一套 50 多个工具、约 77,000 token 的配置，并报出延迟加载之后约 8,700：约 500 token 是搜索工具与未延迟的工具，再加上真正被发现的那三到五个工具约 3,000 token。Anthropic 自己那套环境在优化之前，工具定义达到过 134,000 token。那个 85% 就是从这些数字算出来的。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>它省掉的那笔 token 账，提示词缓存早就省掉了。</h3>
+
+    <p>工具定义是智能体提示词里最适合缓存的东西。它们排在最前面，轮次之间不变，而<a class="xref" href="/zh/concepts/prompt-caching">提示词缓存</a>的计价正是用来奖励这种形状的。拿 Claude Opus 5.6 算一遍——其 2026 年 12 月的公开价目是每百万输入 token 4 美元、一小时缓存写入每百万 8 美元、缓存命中每百万 0.20 美元——「用延迟加载来控成本」这个理由基本就蒸发了。</p>
+
+<pre class="standalone"><span class="c-cm"># 55,000 tokens of tool definitions, Claude Opus 5.6, Dec 2026 list prices</span>
+<span class="c-cm"># uncached, every turn</span>
+55_000 * 4.00 / 1e6   = <span class="c-out">$0.220 per turn</span>   -> 40 turns = <span class="c-out">$8.80</span>
+<span class="c-cm"># cached once at the 1h rate, then read</span>
+55_000 * 8.00 / 1e6   = <span class="c-out">$0.440 once</span>
+55_000 * 0.20 / 1e6   = <span class="c-out">$0.011 per turn</span>   -> 40 turns = <span class="c-out">$0.88</span>
+<span class="c-cm"># deferred: ~3,500 tokens resident after discovery</span>
+ 3_500 * 0.20 / 1e6   = <span class="c-out">$0.0007 per turn</span>  -> 40 turns = <span class="c-out">$0.47</span>
+<span class="c-cm"># for scale: one 15,000-token response at $20/MTok</span>
+15_000 * 20.0 / 1e6   = <span class="c-out">$0.300</span></pre>
+
+    <p>对着未缓存的基线，延迟加载把 8.80 美元这条账砍掉 8.33 美元，85% 这个说法诚实无误。对着已缓存的基线，它在四十个轮次里省下大约 41 美分——每轮不到一分半，比一次半长回复还少。如果你的智能体是一条带着稳定清单和热缓存的长会话，<strong>延迟加载就不是成本优化，而是一项顺带很便宜的上下文优化。</strong>如果你的流量是冷前缀上的一次性请求，那么未缓存那一行才是你的行，省下来的钱是真的。</p>
+
+    <div class="callout warn">
+      <p>在你围着缓存做规划之前，有一条机制后果要先确认：带着 <code class="inline">defer_loading: true</code> 的工具不能同时带 <code class="inline">cache_control</code>，带了 API 就返回 400。断点要打在一个未延迟的工具上。被发现的工具是以 <code class="inline">tool_reference</code> 块的形式就地追加进对话的，不是前置到系统前缀里，所以一次发现是在延长被缓存的那段区域、而不是让它失效——这是好消息，也正是「这功能会跟你的缓存打架」这种惯常担忧在此处并不成立的原因。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>你真正买到的是选工具的准确率，而这份溢价正在缩水。</h3>
+
+    <p>文档把真正的失败模式说得很直白：一旦可用工具超过 30 到 50 个，Claude 挑对工具的能力就开始下滑。这个数字值得记住，因为它远在任何人察觉到 token 问题之前。一个把四台 MCP 服务器聚在一起的团队，越过 50 个工具的时间点，远早于它越过 10,000 token 定义的时间点。</p>
+
+    <p>Anthropic 公布的、开启工具搜索后的 MCP 评测差值，是这个功能上最有用的一组数字；而它们真正有意思的地方是趋势，不是其中任何一个数值。</p>
+
+<pre class="trace standalone"><span class="c-out">Opus 4     49.0%  ->  74.0%     +25.0 points
+Opus 4.5   79.5%  ->  88.1%      +8.6 points</span></pre>
+
+    <p>较弱的那个模型收益是三倍。如果机制确实是「把干扰项从一个拥挤的上下文里拿走」，这正是你该预期的结果；而它带来一个规划后果：在去年的模型上做试点，会高估这个功能对你即将上线的模型的作用；而在你手上最强的模型上做试点，则会低估这份清单对你之后会路由过去的一个便宜模型的损耗。如果你在跑<a class="xref" href="/zh/concepts/model-routing">模型路由</a>，就按层级分别测准确率差值；它不是一个常数。</p>
+
+    <p>上下文余量才是不随模型变强而缩水的那一半。把一份 55,000 token 的清单收回约 95%，就是把 52,000 token 还给对话历史、检索到的文档和工具结果——而在一条长的智能体循环里，真正会用光的正是这份预算。去向可见<a class="xref" href="/zh/deep-dives/memory-and-context/context-budgeting">上下文预算</a>，同一种挤压的运维版本可见 <a class="xref" href="/zh/operations/agentops/mcp-context-overload">MCP 上下文过载</a>。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>你的描述现在是一个检索索引，而召回失败是静默的。</h3>
+
+    <p>这是那处承重的变化，也是最容易被漏掉的一处，因为 API 表面上没有任何东西会提醒你。两个内置变体搜索的都是<strong>工具名、描述、参数名和参数描述</strong>——别的什么都不搜。正则变体（<code class="inline">tool_search_tool_regex_20251119</code>）让 Claude 写 Python <code class="inline">re.search</code> 模式，大小写不敏感，上限 200 字符。BM25 变体（<code class="inline">tool_search_tool_bm25_20251119</code>）接受最长 500 字符的自然语言查询。无论走哪一条，你的清单都已经不再是一份模型去读的列表，而成了一份模型去查询的语料。</p>
+
+    <p>一个描述写成 <code class="inline">"Gets the stock price for a ticker."</code> 的工具，以前顶多是在近邻之间难以区分。一旦被延迟，对于任何按用户说话方式措辞的查询来说，它是<em>够不着的</em>。而这个失败不会抛错：一次什么都没匹配上的搜索，返回的是一个 <code class="inline">tool_search_tool_search_result</code>，里面的 <code class="inline">tool_references</code> 是空数组，不是错误。到了下游，这读起来就是 Claude 判断这个任务不需要工具。</p>
+
+<pre class="trace standalone"><span class="c-err">symptom:  "the agent just answers from memory instead of calling the API"
+cause:    search returned []; nothing in the catalog matched the query
+evidence: server_tool_use block with a pattern, then an empty
+          tool_references array, then a plain text answer</span>
+<span class="c-out">check:    for each task in your eval set, assert that the tool it needs
+          appears in the tool_references of the first search</span></pre>
+
+    <p>所以在把这项功能放进生产之前，你欠自己的那项测量是一个检索指标，而不是一个 token 计数：对评测集里的每个任务，它所需要的那个工具有没有出现在第一次搜索的结果里？能把这个数字推上去的三条做法，恰是文档列出来、而多数清单都略过的那三条——用服务名作前缀，好让一条模式就匹配一整组（<code class="inline">github_</code>、<code class="inline">slack_</code>）；描述里带上用户真正会用的词汇，而不是 API 参考手册的词汇；以及在系统提示词里加一行短句点名有哪些类别，好让 Claude 知道什么值得一搜。这和<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-discovery-and-docs">工具文档与可发现性</a>是同一套功夫，只是如今附带了机制上的后果；而它对「合并」的奖励，正如<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-granularity">工具粒度</a>所主张的那样。</p>
+
+    <div class="callout">
+      <p>如果正则和 BM25 在你的清单上都表现不佳，逃生口是自己写一个客户端搜索工具：在一个普通的 <code class="inline">tool_result</code> 里返回 <code class="inline">tool_reference</code> 块，API 会照样展开它们。这让你可以把一个向量检索器、或者一整套<a class="xref" href="/zh/deep-dives/retrieval-and-rag/hybrid-search-and-reranking">混合检索与重排</a>栈放到工具发现的后面。被引用到的每个工具，仍然需要在顶层 <code class="inline">tools</code> 数组里有一份定义。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>上手路上会咬人的五处机制。</h3>
+
+    <ul>
+      <li><strong>至少得留一个工具是加载着的。</strong>把所有东西都延迟、连搜索工具也延迟，是一个 400：<code class="inline">"At least one tool must have defer_loading=false"</code>。把你在多数请求上都会调用的那三到五个工具留着不延迟，这样常见路径里就没有那次搜索轮次。</li>
+      <li><strong>客户端工具集是整组一起延迟的，而且不在你以为的那个位置设置。</strong>对 <code class="inline">computer_toolset_20260801</code> 和 <code class="inline">browser_toolset_20260801</code> 来说，<code class="inline">defer_loading</code> 要写在条目的 <code class="inline">configs</code> 里的每个成员上，绝不能写在条目本身——在条目层级设置的请求会被拒绝——而且在每个启用的成员上必须取同一个值。被发现时则一次性全部加载。这件事要紧，是因为 token 正好压在这些工具集上：按默认成员声明浏览器工具集会增加约 6,600 个输入 token，计算机工具集约 4,500 个。</li>
+      <li><strong>那次搜索轮次是一次真实的往返。</strong>它不作为服务端工具计量——<code class="inline">usage.server_tool_use</code> 里没有工具搜索这一项——但它是第一个有用动作之前的一次额外模型轮次，落在延迟预算中用户感知得到的那一段上。被发现的工具会在之后的整段对话历史里保持展开，所以这笔开销是每个工具一次，不是每个轮次一次。</li>
+      <li><strong>结果条数默认是五。</strong>Claude 可以把 <code class="inline">limit</code> 抬到 1 到 10,000 之间的任意值，每次请求最多也能延迟 10,000 个工具，但默认返回是五个。如果你的清单跨服务器存在近似重复——也就是<a class="xref" href="/zh/deep-dives/mcp/tool-name-collisions-across-servers">工具名冲突</a>所描述的情形——那么五条结果可能是同一项能力的五种写法。</li>
+      <li><strong>它并非到处都有。</strong>这项功能在 Claude Managed Agents 里不可用；在 Amazon Bedrock 的 <code class="inline">bedrock-runtime</code> 路径上，它走的是 <code class="inline">InvokeModel</code> 而不是 <code class="inline">Converse</code>。在你设计一份依赖它的清单之前，先查清楚。</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>判定规则，以及延迟加载修不了的那件事。</h3>
+
+    <p>Anthropic 自己的建议是一道合理的初筛：工具数到十个或以上、定义超过 10,000 token、选工具准确率已经肉眼可见地下滑、或者你把 MCP 服务器聚合到了数百个工具的规模，就该伸手去拿工具搜索；工具数不到十个、每个工具每次请求都要用、或者整份清单不到 100 token，就跳过。请在这道筛子前面再加一条你自己的条件：<strong>一条 200 字符的正则、或一句 500 字符的自然语言查询，由一个没见过你这份清单的模型写出来，能不能从你的工具名和描述里把对的那个工具捞出来？</strong>如果答案是不能，先修清单。把延迟加载用在一份搜不动的清单上，是把一个你看得见的上下文问题，换成了一个你看不见的召回问题。</p>
+
+    <p>而且延迟加载碰不到工具开销的另一半。定义是固定成本，<a class="xref" href="/zh/deep-dives/tool-capability-design/shaping-tool-results">工具结果</a>才是可变成本；在一条长的智能体循环里，占大头的是结果。一份被削到 8,700 token 的清单，如果返回的是 40,000 token 的 JSON 大块，那是把问题挪了个地方，不是解决了它——见<a class="xref" href="/zh/deep-dives/mcp/mcp-large-results-and-pagination">大结果与分页</a>。互补的那根杠杆，是在「一套流程就够用」的地方干脆不要把能力做成工具定义发出去：<a class="xref" href="/zh/deep-dives/mcp/skills-over-mcp">用 Skills 而不是 MCP</a> 是同一套即时取用的论证往上挪了一层，而<a class="xref" href="/zh/operations/agentops/tool-catalog-lifecycle">工具目录生命周期</a>则是「当搜索开始依赖这份语料之后，如何不让它腐烂」。</p>
+
+    <div class="callout tip">
+      <p><strong>一小时版本。</strong>用 token 计数接口数一数你 <code class="inline">tools</code> 数组里的 token，再数一数工具个数。如果超过 50 个工具，就为准确率而不是为账单开启工具搜索——然后立刻把召回检查建起来：从评测集里取 50 个任务，每个都作为一次冷请求跑一遍，断言任务所需的那个工具出现在第一次搜索的结果里。不管这个数字是多少，它现在就是你智能体正确率的天花板，而且没有任何提示词改动能把它抬高。把最差的三条描述改掉，重跑，并把这个测试留在 <a class="xref" href="/zh/deep-dives/evaluating-agents/eval-driven-development-and-ci">CI</a> 里。</p>
+    </div>
+  </div>
+</section>
