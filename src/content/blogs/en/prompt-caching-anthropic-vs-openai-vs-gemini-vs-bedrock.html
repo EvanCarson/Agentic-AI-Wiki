@@ -1,0 +1,167 @@
+<p class="lede">Every one of the four big APIs now caches your prompt prefix without being asked, which quietly inverted what the explicit cache marker is for: it is no longer the switch that turns caching on, it is the lever that decides what you will <em>not</em> pay to write. And the two largest vendors are moving in opposite directions on whether you get that lever at all — so the only cache optimisation that survives a provider switch is the order you put things in.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Four implementations of one idea, as of late December 2026. The column that matters is the third one: whether the provider bills the act of writing to the cache, because that is what decides whether marking a prefix is free to get wrong.</p>
+  <table>
+    <thead>
+      <tr><th>Provider</th><th>Default behaviour</th><th>Write charge</th><th>Lifetime</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Claude API</td>
+        <td>Automatic caching, plus explicit <code>cache_control</code> markers</td>
+        <td>1.25&times; base input at 5 minutes, 2&times; at 1 hour</td>
+        <td>5 minutes or 1 hour, your choice</td>
+      </tr>
+      <tr>
+        <td>OpenAI API</td>
+        <td>Implicit by default from 1,024 tokens; explicit mode available</td>
+        <td>None published</td>
+        <td>30 minutes, fixed</td>
+      </tr>
+      <tr>
+        <td>Gemini API (Gemini 4)</td>
+        <td>Implicit only &mdash; explicit caching is not supported</td>
+        <td>1.25&times; base input from 12 January 2027</td>
+        <td>Provider's choice</td>
+      </tr>
+      <tr>
+        <td>Amazon Bedrock</td>
+        <td>Implicit (best effort) plus explicit <code>cachePoint</code></td>
+        <td>1.25&times; uncached input on GPT-5.6 models</td>
+        <td>5 minutes, 1 hour on some Claude models</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/prompt-caching-anthropic-vs-openai-vs-gemini-vs-bedrock/data-who-decides.svg" alt="Matrix comparing the Claude API, OpenAI API, Gemini 4 and Bedrock across automatic caching, explicit breakpoints, write pricing and lifetime control." width="900" height="400" loading="lazy" />
+    <figcaption>Only Gemini 4 takes the breakpoint away entirely; only OpenAI takes the write charge away entirely.</figcaption>
+  </figure>
+
+  <figure>
+    <img src="/blogs/prompt-caching-anthropic-vs-openai-vs-gemini-vs-bedrock/data-write-premium.svg" alt="Horizontal bar chart of cache write price as a multiple of base input: Claude one-hour 2x, Claude five-minute 1.25x, Gemini 4 from January 2027 1.25x, Bedrock GPT-5.6 1.25x, OpenAI 1x." width="900" height="400" loading="lazy" />
+    <figcaption>The write premium is the whole reason a breakpoint is a decision rather than a default.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Claude API &mdash; you mark it, you pay for it, and the slots are countable</h2>
+  <p>Anthropic's model is the most explicit of the four and therefore the easiest to reason about. You place a <code>cache_control</code> marker on a content block, the prefix up to that point is written to the cache, and subsequent requests that share that exact prefix read it back at a discount.</p>
+
+  <h3>The multipliers, and the per-model exceptions</h3>
+  <p>A cache write with the default five-minute TTL costs 1.25&times; the base input price; a one-hour TTL costs 2&times;. A cache read costs 0.1&times; base input, with two documented exceptions that are easy to miss and material if you are on those models: reads cost 0.05&times; on Claude Opus 5.6, Opus 5.5, Sonnet 5.6 and Sonnet 5.5, and 0.025&times; on Claude Fable 5.2, Fable 5.1, Mythos 5.2 and Mythos 5.1. Refreshing an entry on use costs nothing extra.</p>
+  <p>Those three numbers give you the break-even directly. For <em>N</em> requests sharing one prefix, the five-minute option costs 1.25 + 0.1(<em>N</em>&minus;1) against <em>N</em> uncached, so it wins from the second request. The one-hour option costs 2 + 0.1(<em>N</em>&minus;1), so it wins from the third. That is the entire decision: if you expect a prefix to be reused twice, cache it; if you expect it to survive a gap longer than five minutes, pay double for the write.</p>
+
+  <h3>Four slots, and automatic caching takes one</h3>
+  <p>A request may carry at most four explicit cache breakpoints. Automatic caching consumes one of those four slots, which leaves three for you to place by hand, and a request that already uses all four returns a 400 when automatic caching tries to add its own. This is the most common surprise in the Claude implementation and it only appears once a codebase has grown enough to have several people adding markers.</p>
+  <p>The minimum cacheable prompt is 512 tokens on the current generation &mdash; Fable 5.x, Mythos 5.x, Opus 5.6, 5.5 and 5, Sonnet 5.6 and 5.5, Haiku 5.5 &mdash; rising to 1,024 on Opus 4.8 and Sonnet 4.6 and 4,096 on Opus 4.6 and 4.5. A prompt below the minimum is processed without caching and returns no error, so the only way to know it happened is to read <code>cache_creation_input_tokens</code> and <code>cache_read_input_tokens</code> in the usage block. Both zero means nothing was cached.</p>
+</section>
+
+<section>
+  <h2>OpenAI API &mdash; free to write, impossible to schedule</h2>
+  <p>OpenAI's caching is automatic and has been since 2024: prompts of 1,024 tokens or more are cached without configuration, hits require an exact prefix match, and matching happens in 128-token increments. Usage comes back in <code>usage.prompt_tokens_details</code>.</p>
+  <h3>Explicit mode arrived on top of the implicit default</h3>
+  <p>The interesting change is recent. Alongside GPT-6 in September 2026, OpenAI added <code>prompt_cache_options</code> with a <code>mode</code> field whose default is <code>implicit</code>, plus explicit cache breakpoints, with up to four cache writes per request in explicit mode. The documented use is narrow and worth quoting in spirit: set explicit mode when later content is not worth writing to the cache. In explicit mode a request with no marker performs no cache write at all &mdash; which is the point, and also a trap if you switch modes globally and forget to mark anything.</p>
+  <p>The <code>ttl</code> field accepts one value, <code>30m</code>, which is also the default. So OpenAI gives you the cheapest write of the four and the least control over how long it lasts: you cannot buy a longer life for a prefix that a human will come back to in an hour, and you cannot decline to pay for a long one, because there is nothing to decline.</p>
+</section>
+
+<section>
+  <h2>Gemini 4 &mdash; the breakpoint was removed, not deprecated</h2>
+  <p>Google went the other way, and did it on its newest models. The Gemini API caching documentation states that Gemini 4 models use implicit caching by default and that explicit caching is not supported on them; developer reports of explicit cache creation returning a 400 on Gemini 4 Argon while the same prefix caches fine on Gemini 3.7 Flash match that reading, and a Google staff reply on the developer forum declined to give an ETA for explicit support.</p>
+  <p>What you get instead is an implicit cache that applies to shared prompt prefixes of 4,096 tokens or more &mdash; a figure the Gemini 4 migration guides tell you to design around by putting static content first and removing explicit cache calls. Two prices are worth diarising. Cache writes on all Gemini 4 models cost 1.25&times; the service tier's base input rate starting 12 January 2027. And explicit cache storage, where it still exists on older models, is billed by time rather than by use, listed per model tier: $0.50 per million tokens per hour through 31 December 2026, doubling to $1.00 per million tokens per hour in 2027.</p>
+  <p>The honest summary of the Gemini 4 position is that caching became a provider optimisation rather than a customer control. Implicit caching carries no cost-saving guarantee &mdash; the documentation says so, and developers report misses on prefixes they expected to hit.</p>
+</section>
+
+<section>
+  <h2>Bedrock &mdash; one syntax across model families, and the per-model asterisks</h2>
+  <p>Bedrock supports both modes: implicit caching that happens automatically and is explicitly described as best effort, and explicit caching where you place cache checkpoints yourself. Its genuine advantage is syntactic. The Converse API's <code>cachePoint</code> block is identical across supported model families, so the same code caches a Claude prompt and an Amazon Nova one, which is the nearest thing to portability anybody offers.</p>
+  <p>The asterisks are per model rather than per API. Explicit caching for GPT-5.6 models on Bedrock bills cache reads at a 90% discount against uncached input and cache writes at 1.25&times;. A one-hour cache duration arrived in January 2026 for a set of Claude models and is billed at a different rate from the standard five-minute cache. AWS's own headline figure for caching is up to 90% cost reduction and up to 85% latency reduction on supported models &mdash; a ceiling, not a forecast, and one that assumes a hit rate you have to earn.</p>
+</section>
+
+<section>
+  <h2>Cross-cutting: what a miss costs you, and what you can see</h2>
+  <figure>
+    <img src="/blogs/prompt-caching-anthropic-vs-openai-vs-gemini-vs-bedrock/arch-prefix-layout.svg" alt="Diagram of one request split into stable segments (system prompt, tool definitions, retrieved reference block) followed by a breakpoint and then volatile segments (conversation, newest tool result)." width="900" height="500" loading="lazy" />
+    <figcaption>The layout is the portable part: static first, volatile last, breakpoint at the seam.</figcaption>
+  </figure>
+
+  <h3>A miss is priced differently in each direction</h3>
+  <p>On the Claude API and on Bedrock a miss costs you a write premium you already paid for, so a prefix you marked and then changed is a 1.25&times; charge with nothing to show for it. On OpenAI a miss costs you only the discount you did not get, because there is no write charge to waste. On Gemini 4 today a miss costs nothing extra and buys you nothing, and from 12 January 2027 it will cost a 1.25&times; write you did not ask to make. That ordering is why the same engineering habit &mdash; editing the system prompt in place to fix a wording nit &mdash; is a shrug on one provider and a visible line on another.</p>
+
+  <h3>Observability is the part nobody ports</h3>
+  <p>All four report cache usage, and none of them report it the same way: Anthropic in <code>cache_creation_input_tokens</code> and <code>cache_read_input_tokens</code>, OpenAI in <code>usage.prompt_tokens_details</code>, and the cloud platforms in their own usage records. If you run on more than one provider, the hit rate is the metric your gateway has to normalise, and it is worth doing, because hit rate is the only number that tells you whether your prefix is actually stable. See <a href="/operations/evaluation-and-observability/tracing-and-observability">tracing and observability</a>.</p>
+
+  <h3>Agents break caches in a way chat does not</h3>
+  <p>A chat prompt is stable by nature. An agent loop re-sends the system prompt, the tool definitions and the whole transcript on every step, which is what makes caching worth more to agents than to anything else &mdash; and it also means an agent has more ways to invalidate the prefix. Changing <code>tool_choice</code> between requests invalidates the cached messages on the Claude API, while tool definitions and the system prompt stay cached. Add a tool mid-run, re-sort a JSON object, inject a timestamp near the top of the prompt, and you have paid for a write that will never be read.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Claude API / Bedrock</th><th>OpenAI API</th><th>Gemini 4</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Long static prefix, steady traffic</td>
+        <td>Mark it; pays back from the second request</td>
+        <td>Nothing to do, it is already cached</td>
+        <td>Nothing to do, and no guarantee</td>
+      </tr>
+      <tr>
+        <td>Bursty traffic with gaps over 5 minutes</td>
+        <td>Buy the 1-hour TTL at 2&times;; pays back from the third request</td>
+        <td>No option &mdash; 30 minutes is the only lifetime</td>
+        <td>No option</td>
+      </tr>
+      <tr>
+        <td>Big prompt, mostly volatile tail</td>
+        <td>Place the breakpoint at the seam</td>
+        <td>Switch to explicit mode and mark only the head</td>
+        <td>Reorder the prompt; that is the whole lever</td>
+      </tr>
+      <tr>
+        <td>Several model families in one codebase</td>
+        <td>Bedrock: one <code>cachePoint</code> syntax everywhere</td>
+        <td>Per-API fields, normalise in your gateway</td>
+        <td>Per-API fields, normalise in your gateway</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The through-line: write the prompt so the stable part comes first and the volatile part comes last, and you have done the work that pays on all four. Everything else is a vendor field that may not exist next year, in either direction &mdash; OpenAI added one in September 2026, Google removed one on the generation after that.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Does a cache hit make the model cheaper or just faster?</h3>
+  <p>Both, and the discount is the larger effect. On the Claude API a read is 0.1&times; base input, or 0.05&times; on Opus 5.6 and Sonnet 5.6 and 0.025&times; on Fable 5.2 and Mythos 5.2. Latency improves because the prefix does not need reprocessing, which is why AWS quotes up to 85% latency reduction alongside its cost figure.</p>
+  <h3>If caching is automatic everywhere, why mark anything?</h3>
+  <p>Because on the providers that charge for writes, marking is how you decline to pay for one. OpenAI's own guidance for explicit mode is to use it when later content is not worth writing to the cache &mdash; the marker is a budget decision about the tail of your prompt, not a feature toggle.</p>
+  <h3>How many cache breakpoints can one request have?</h3>
+  <p>Four on the Claude API, of which automatic caching consumes one, leaving three; a request that already uses all four returns a 400 when automatic caching tries to add its own. OpenAI allows up to four cache writes per request in explicit mode. Gemini 4 allows none, because explicit caching is not supported there.</p>
+  <h3>Why did my prefix stop hitting after a small edit?</h3>
+  <p>Because hits need an exact prefix match, so anything earlier in the request invalidates everything after it. The usual culprits in an agent are a timestamp or request id near the top of the system prompt, a tool added mid-run, a JSON object serialised in a different key order, and &mdash; on the Claude API specifically &mdash; a change to <code>tool_choice</code>, which invalidates the cached messages while leaving tool definitions and the system prompt cached.</p>
+  <h3>Is a short prompt silently not cached?</h3>
+  <p>Yes, and that is documented behaviour rather than a bug. The Claude API processes a prompt below the minimum without caching and returns no error; OpenAI's threshold is 1,024 tokens; Gemini 4's implicit caching applies from 4,096 tokens of shared prefix. Read the usage fields rather than assuming.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/deep-dives/architectures-and-patterns/context-caching-economics">Context caching economics</a> — the arithmetic of caching across a whole agent run, including how caching stacks with batch pricing.</li>
+    <li><a href="/concepts/prompt-caching">Prompt caching</a> — the concept page, if you want the mechanism before the price list.</li>
+    <li><a href="/concepts/cache-affinity">Cache affinity</a> — why routing and tenancy decide whether your hit rate is real.</li>
+    <li><a href="/deep-dives/architectures-and-patterns/caching-tool-results">Caching tool results</a> — the other cache in an agent loop, which saves none of your token bill.</li>
+    <li><a href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV cache budgeting for agent loops</a> — the same problem one layer down, if you serve your own models.</li>
+  </ul>
+  <h3>Provider documentation:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">Claude API — prompt caching</a></li>
+    <li><a href="https://developers.openai.com/api/docs/guides/prompt-caching">OpenAI — prompt caching</a></li>
+    <li><a href="https://ai.google.dev/gemini-api/docs/caching">Gemini API — context caching</a></li>
+    <li><a href="https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html">Amazon Bedrock — prompt caching</a></li>
+  </ul>
+</section>

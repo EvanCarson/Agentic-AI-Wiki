@@ -1,87 +1,114 @@
 <section class="phase">
   <div class="phase-num">D7</div>
   <div class="week">深入解析 · 架构与模式</div>
-  <h2>工具使用循环与错误恢复。</h2>
-  <p class="goal">本节每种模式都调用工具，而工具会失败：超时、参数畸形、空结果、部分成功。一种架构能否在现实面前存活，正是在这里——在架构图省略的错误处理层——被决定的。本文涵盖失败分类法、恢复循环，以及有副作用工具的持久性问题。</p>
+  <h2>一次失败的工具调用有三条回程通道，而默认的那一条，恰恰是模型被允许永远看不到的那条。</h2>
+  <p class="goal">2026 年 7 月 28 日的 MCP 规范写明：客户端<strong>应当（SHOULD）</strong>把工具执行错误交给模型，而只是<strong>可以（MAY）</strong>把协议错误交给它——所以一个任由异常冒泡成 JSON-RPC <code class="inline">-32603</code> 的服务器，并不是写了一条更差的错误消息，而是把一个本可修复的失败挪到了宿主有权直接吞掉的通道上。因此错误恢复首先是一个路由问题，其次才是重试问题：按失败类别决定由哪条通道承载它，下文的分类法正是从这一个选择推导出来的。</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>工具失败的分类法——因为每类需要不同回应。</h3>
+    <h3>三条通道、三种受众，而其中只有一条能抵达那个会推理的东西。</h3>
 
-    <p>"工具失败了"不可执行。生产级智能体必须区分失败类别，因为正确恢复因类而异，混淆它们是大多数智能体不稳定的根因：</p>
+    <p>每一次工具失败都会落到某个地方。它落在哪里，决定了谁有能力对它采取行动，而这三个地方并不可以互换：</p>
 
     <ul>
-      <li><strong>调用畸形。</strong>模型产出违反 schema 或语义无效（错误日期、不存在的 ID）的参数。恢复：把精确的结构化错误返回给模型让它重试——这是模型恢复得最好的失败。</li>
-      <li><strong>瞬时基础设施故障。</strong>超时、503、限流、网络抖动。恢复：带指数退避的确定性重试，<em>在 harness 中，而非通过模型</em>。模型永远不该看到瞬时抖动。</li>
-      <li><strong>空/无用结果。</strong>调用成功但返回无用之物（无搜索命中、空列表）。恢复：这是推理问题而非错误——作为观察暴露出来，让模型重新表述或换方法。</li>
-      <li><strong>硬语义失败。</strong>权限拒绝、资源不存在、前置条件不满足。恢复：通常重试无法恢复；模型必须重规划或升级给人。</li>
-      <li><strong>部分成功。</strong>一个批量/多项工具对部分项成功、对其他项失败。恢复：最难的情形——返回结构化的逐项结果，让智能体能在成功子集上行动并就其余作决定。</li>
+      <li><strong>传输/harness 通道。</strong>连接被重置、503、429、超时。你的进程之外没有任何人该知道这些：harness 带退避重试，模型的对话记录纹丝不动。一次抵达模型的瞬时抖动，花掉一步却什么都换不来。</li>
+      <li><strong>协议错误通道。</strong>在 MCP 中就是 JSON-RPC 错误——未知工具的 <code class="inline">-32602</code>、畸形的 <code class="inline">CallToolRequest</code>、服务器故障。2026-07-28 规范把这些描述为"请求结构本身的问题，模型较难修复"，并规定客户端<em>可以（MAY）</em>把它们提供给模型，"尽管这些较不可能带来成功的恢复"。MAY 的意思是：你的宿主完全有理由把它丢掉。</li>
+      <li><strong>结果通道。</strong>一个<em>成功的</em> JSON-RPC 响应，其 result 里带着 <code class="inline">isError: true</code> 和一段文本消息。规范把这条通道留给那些"含有可操作反馈、语言模型可据以自我纠正并带着调整后的参数重试"的错误，并告诉客户端<em>应当（SHOULD）</em>把它们传下去。在 Claude API 上，同一条通道是带 <code class="inline">is_error: true</code> 的 <code class="inline">tool_result</code> 块。</li>
     </ul>
 
+    <p>真正有后果的细节，是规范把哪一类失败放在了结果通道上。输入校验——日期格式不对、取值越界——被列在<em>工具执行</em>错误之下，而不是协议错误，哪怕违反 schema 感觉上更像是结构性问题。这是刻意的：模型能把一个错误的日期改对，却改不了一个不存在的工具名。</p>
+
     <div class="callout warn">
-      <p>主导的生产反模式：把这一切坍缩为一个喂回模型的通用 <code class="inline">"Error: something went wrong"</code> 字符串。模型分不清一个该忽略的瞬时抖动与一个必须升级的权限失败，于是要么无限重试要么放弃——两者看起来都像一个挂起或"笨"的智能体。错误分类法不是润色；它是鲁棒智能体与不稳定智能体之间的差别。</p>
+      <p>打破这一点最常见的方式，是压根不写错误处理。在工具处理函数里抛出异常，服务器框架就会尽职地把它转成一个 JSON-RPC 错误——MCP 的 Ruby SDK 一直就是这么做的，直到 2026 年的一次修复把抛出的异常改为返回带 <code class="inline">isError: true</code> 的成功响应。整个过程没有任何一行警告日志。这个工具在宿主眼里是坏的，在模型眼里是不存在的，而你的 trace 里会出现一步「根本没有发生过」。</p>
     </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>恢复循环：分层，模型为最外环。</h3>
+    <h3>把分类法写成一张路由表。</h3>
 
-<pre class="standalone"><span class="c-cm"># Tool dispatch with layered recovery</span>
-<span class="c-kw">def</span> <span class="c-fn">dispatch</span>(call):
-    <span class="c-kw">try</span>:
-        args = schema.<span class="c-fn">validate</span>(call.args)              <span class="c-cm"># layer 0: pre-flight</span>
-    <span class="c-kw">except</span> SchemaError <span class="c-kw">as</span> e:
-        <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"INVALID_ARGS"</span>, e.detail)   <span class="c-cm"># → model retries</span>
+    <p>"工具失败了"不可执行。五个类别，每一类配一条通道和一种恢复方式；混淆它们正是大多数智能体不稳定的根因：</p>
 
-    <span class="c-kw">for</span> attempt <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_RETRIES):              <span class="c-cm"># layer 1: deterministic</span>
-        <span class="c-kw">try</span>:
-            <span class="c-kw">return</span> <span class="c-fn">ok</span>(TOOLS[call.name](**args))
-        <span class="c-kw">except</span> Transient <span class="c-kw">as</span> e:
-            <span class="c-fn">backoff</span>(attempt)                        <span class="c-cm"># model never sees this</span>
-        <span class="c-kw">except</span> HardFailure <span class="c-kw">as</span> e:
-            <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"UNRECOVERABLE"</span>, e.reason)  <span class="c-cm"># → model replans</span>
-    <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"EXHAUSTED_RETRIES"</span>, call.name)   <span class="c-cm"># → model replans</span></pre>
+    <ul>
+      <li><strong>调用畸形</strong>——违反 schema 或语义无效的参数。<em>结果通道。</em>把约束和收到的值一并返回；这是模型恢复得最好的一类失败。</li>
+      <li><strong>瞬时基础设施故障</strong>——超时、503、限流、网络抖动。<em>harness 通道。</em>带退避与抖动的确定性重试，对模型不可见。例外：当限流给出的等待时间明确长于你的单步预算时，应当作为结果浮现出来，因为模型也许有更便宜的路可走。</li>
+      <li><strong>空结果或无用结果</strong>——调用成功，返回的东西没用。<em>走结果通道，而且根本不是错误。</em>零条搜索命中是一个观察；给它打上 <code class="inline">is_error</code>，等于教会模型「你的查询无效」，而它其实只是运气不好。</li>
+      <li><strong>硬语义失败</strong>——权限拒绝、资源不存在、前置条件不满足。<em>结果通道。</em>重试无法恢复；模型必须重规划或升级给人。在消息里就把该走哪条说清楚。</li>
+      <li><strong>部分成功</strong>——批量工具对一部分项成功、对另一部分失败。<em>走结果通道，并逐项结构化。</em>这是最难的一种，因为单独一个 <code class="inline">is_error</code> 标志会抹掉那些已经成功的子集，并邀请模型把它们重做一遍。</li>
+    </ul>
 
-    <p>原则：<strong>在能恢复的最低层确定性地恢复；只把真正需要推理的升级给模型。</strong>schema 校验在任何副作用前捕获畸形调用。重试循环不可见地吸收瞬时故障。只有硬语义失败与重试耗尽才到达模型——作为它能推理的结构化观察，永不是原始堆栈跟踪。</p>
+    <p>在动手写处理函数之前，先为你的工具面把这张表写下来。它很短、很稳定，而且正是它让那句通用的 <code class="inline">"Error: something went wrong"</code> 不会在凌晨两点匆忙上线。措辞层面见<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-error-messages">工具错误消息</a>，而那些告诉客户端「重试到底安不安全」的提示，见<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-annotations-and-trust">工具注解与信任</a>。</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>错误消息就是提示词。把它工程化。</h3>
+    <h3>恢复循环：在能恢复的最低层恢复，只把需要推理的东西往上送。</h3>
 
-    <p>当一个错误确实到达模型，那条消息<em>就是</em>引导下一动作的提示词片段。含糊的错误产出乱抓式重试；具体的错误产出有针对性的纠正。对比：</p>
+<pre class="standalone"><span class="c-cm"># Tool dispatch, routed by channel</span>
+<span class="c-kw">def</span> <span class="c-fn">dispatch</span>(call):
+    <span class="c-kw">if</span> call.name <span class="c-kw">not in</span> TOOLS:
+        <span class="c-kw">raise</span> <span class="c-fn">ProtocolError</span>(-32602, <span class="c-st">f"unknown tool: {call.name}"</span>)  <span class="c-cm"># host, not model</span>
+
+    <span class="c-kw">try</span>:
+        args = schema.<span class="c-fn">validate</span>(call.args)
+    <span class="c-kw">except</span> SchemaError <span class="c-kw">as</span> e:
+        <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"INVALID_ARGS"</span>, e.field, e.constraint, e.received)
+
+    <span class="c-kw">for</span> attempt <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_RETRIES):              <span class="c-cm"># harness channel</span>
+        <span class="c-kw">try</span>:
+            <span class="c-kw">return</span> <span class="c-fn">ok</span>(TOOLS[call.name](**args, idempotency_key=call.id))
+        <span class="c-kw">except</span> Transient <span class="c-kw">as</span> e:
+            <span class="c-fn">backoff</span>(attempt, jitter=<span class="c-kw">True</span>)                <span class="c-cm"># model never sees this</span>
+        <span class="c-kw">except</span> HardFailure <span class="c-kw">as</span> e:
+            <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"UNRECOVERABLE"</span>, reason=e.reason, hint=e.hint)
+    <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"EXHAUSTED_RETRIES"</span>, tool=call.name, attempts=MAX_RETRIES)</pre>
+
+    <p>这段草图里有三样东西是承重的，而且常常缺席。未知工具那一路是抛出而非返回，因为那确实是宿主的问题。幂等键由调用 id 推导而来，并被传递<em>进</em>工具内部，于是它上方那个重试循环对一次写操作也是安全的。而每一条会抵达模型的路径，返回的都是一个结构，不是一个字符串。</p>
+
+    <p>有一条 API 层面的规则约束着整个设计：在 Claude API 上，前一个 assistant 轮次里的每一个 <code class="inline">tool_use</code> 块，你都必须回一个 <code class="inline">tool_result</code> 块，<em>哪怕那个工具失败了</em>，而且这些结果必须排在 content 数组的最前面。少回一个，请求就会失败，并在错误里点名那个没有解决的 <code class="inline">tool_use</code> id。你没有「这一个就当没发生过」这种状态可用；一次你描述不出来的失败，仍然是一个你必须作答的轮次。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>错误消息就是提示词片段，而厂商现在已经把这句话写进文档了。</h3>
+
+    <p>当一个错误确实抵达模型时，那条消息<em>就是</em>一段引导下一步动作的提示词。Anthropic 的工具使用指南用祈使句说了这件事：要写有指导性的错误消息，"不要用 <code class="inline">failed</code> 这类通用错误，而要写清出了什么问题、以及 Claude 接下来该试什么"，它自己给的范例是 <code class="inline">"Rate limit exceeded. Retry after 60 seconds."</code>——这句话与其说是诊断，不如说是一条等待指令。</p>
 
 <pre class="trace standalone"><span class="c-err">BAD:  Error: request failed</span>
 <span class="c-out">GOOD: INVALID_ARGS on create_ticket: field "priority" must be one
       of [low, medium, high, urgent]; received "P1". Re-call with a
       valid value.</span></pre>
 
-    <p>好的消息陈述了错误类别、出错字段、约束、收到的值与纠正动作。给出这个，模型几乎完美地从畸形调用中恢复；给"request failed"则几乎从不。这是智能体错误处理中投资回报最高的一环，也是最常被跳过的一环。</p>
+    <p>那条好消息携带了五个字段：类别、出问题的字段、约束、收到的值、纠正动作。给了这些，模型从畸形调用中恢复得接近可靠；只给"request failed"，则接近从不。同样这五个字段，也正是让失败类别<em>可度量</em>的东西：<code class="inline">UNRECOVERABLE</code> 的激增是一起事故，<code class="inline">INVALID_ARGS</code> 的激增是 schema 或描述的 bug，而你无法靠 grep 散文把这两者分开。</p>
 
-    <div class="callout tip">
-      <p>让你的工具层以固定、可解析的形状返回错误（<code class="inline">{code, field, constraint, received, hint}</code>）。它改善模型恢复，让失败类别可度量，并让你能按类别告警（<code class="inline">UNRECOVERABLE</code> 激增是事故；<code class="inline">INVALID_ARGS</code> 激增是提示/schema bug）。</p>
-    </div>
-  </div>
-
-  <div class="step">
-    <div class="step-num">STEP 4</div>
-    <h3>副作用：幂等性、持久性与真相。</h3>
-
-    <p>只读工具宽恕重试。有副作用的工具（发邮件、扣款、改动生产）不宽恕——盲目重试会重复发送。让恢复安全的纪律：</p>
-
-    <ul>
-      <li><strong>幂等键。</strong>从预期效果派生一个键；工具在服务端去重。现在 harness 重试层对变更调用也安全。</li>
-      <li><strong>工具结果是真相，而非模型的信念。</strong>只有当工具返回成功，智能体才"认为"邮件发出去了。状态转移跟随工具结果，绝不跟随模型的叙述——一个在失败调用后说"完成"的模型，就是经典的静默损坏 bug。</li>
-      <li><strong>长/关键流程用持久执行。</strong>持久化轨迹（一个工作流/检查点引擎），使计划中途崩溃从最后完成的步骤恢复，而非重跑副作用。这就是为何 plan-and-execute 显式、可持久化的计划对高风险工作在运维上比内存中的 ReAct 历史更安全。</li>
-      <li><strong>补偿动作。</strong>当一个多步流程中途失败且已提交副作用时，智能体需要显式的回滚/补偿工具——对"钱已转走"没有自动撤销。</li>
-    </ul>
+    <p>与之对冲的是：一条好的错误消息同时是一张「再试一次」的邀请函，而模型会接受它。Anthropic 自家文档在给出 <code class="inline">is_error</code> 范例的同时就提醒，Claude "随后可能带着一个新的 <code class="inline">tool_use</code> 块再次调用该工具，所以要限制你的循环允许多少次重试"。两半缺一不可。一条没信息量的错误会造出一个乱扑腾的智能体；一条有信息量却没有重试上限的错误，会造出一个自信的智能体，并让你为二十次一模一样的尝试付钱——见<a class="xref" href="/zh/concepts/retry-amplification">重试放大</a>，并且要按工具、按任务分别设上限，而不只是设一个全局值。</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 5</div>
-    <h3>横切要点。</h3>
+    <h3>副作用：工具结果是你拥有的唯一真相。</h3>
 
-    <p>错误恢复不是你选择的模式；它是决定你所选模式在生产中是否奏效的那一层。ReAct 的循环、plan-and-execute 的重规划、反思的校验器、路由器的兜底——没有有纪律的错误分类法、确定性的低层恢复、工程化的错误消息和幂等的副作用，每一种都会退化成抖动、静默损坏或挂起的智能体。诚实的权衡很直白：<strong>这一层不光鲜，且缺席于每张架构图，而生产智能体可靠性的大部分实际上正是在这里被赢得或输掉。</strong></p>
+    <p>只读工具容得下重试。有副作用的工具容不下，而让恢复变安全的那些纪律都不光鲜：</p>
+
+    <ul>
+      <li><strong>幂等键。</strong>从「打算造成的效果」推导出一个键，并在服务端去重，这样 harness 的重试层在写操作上才是安全的。没有它，你的退避循环就是一台重复发送生成器。见<a class="xref" href="/zh/operations/agentops/idempotency-and-retries">幂等与重试</a>。</li>
+      <li><strong>状态迁移跟随结果，而绝不跟随叙述。</strong>只有工具说发出去了，这封邮件才算发出去了。一个在调用失败之后写下"已完成"的模型，正是那个经典的静默损坏 bug——这也正是 <code class="inline">is_error</code> 这个标志该长在结果上、而不是长在散文里的原因。</li>
+      <li><strong>长流程与关键流程要有持久执行。</strong>把轨迹持久化，让计划执行到一半的崩溃能从最后一个已完成步骤恢复，而不是把副作用重跑一遍；这正是「显式计划优于内存中历史」的运维理由。见<a class="xref" href="/zh/deep-dives/architectures-and-patterns/durable-execution-langgraph-plus-temporal">持久执行</a>。</li>
+      <li><strong>补偿动作。</strong>当一个多步流程在中途失败、而副作用已经提交时，智能体需要显式的回滚工具。「钱已经划走了」没有自动撤销，而一个被要求即兴发挥的模型真的会去即兴发挥。</li>
+      <li><strong>任务要有终态，而不只是调用有终态。</strong>一个在重试上限之后仍然不可能成功的调用，需要有地方可去：<a class="xref" href="/zh/operations/agentops/poison-tasks-and-dead-letter-queues">一条死信队列</a>加一个人，而不是一个永远重新进入规划器的循环。</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>结果通道同时也是注入通道。</h3>
+
+    <p>把可修复的错误路由给模型是正确的，而它有一个值得大声说出来的后果：你刚刚为第三方文本进入推理上下文修了一条可靠的路。Anthropic 的文档正是标出了这一点——工具结果"常常携带来自你控制范围之外的内容：网页、收件箱邮件、用户上传、第三方 API"，而其指引是把这些内容留在 <code class="inline">tool_result</code> 块里，而不是放进 system 提示词或普通的 user 文本，恰恰因为那个块是对话记录中被标记为不可信的那一部分。</p>
+
+    <p>错误路径是最容易忘掉这件事的地方。一个上游 API 返回了由攻击者控制的 <code class="inline">message</code> 字段，被你原样抄进 <code class="inline">is_error</code> 的内容里，这就是有人帮着送信的<a class="xref" href="/zh/operations/safety-and-security/prompt-injection">提示词注入</a>。所以那套五字段结构的价值要算两遍：一个结构化的错误里只有一个格位是自由文本，那个格位正是你负责截断并打上标签的那个，而类别、字段与约束都来自你自己的 schema，而不是来自那台远端服务器。</p>
+
+    <div class="callout tip">
+      <p>在你下一个工具上线之前就做这些。为你的工具面写出那张五类路由表；让每个处理函数在结果通道上返回 <code class="inline">{code, field, constraint, received, hint}</code>，而只对未知工具与畸形请求抛出；按工具、按任务各设一个重试上限；给每个写操作工具传入一个由调用 id 推导的幂等键；再加一块按 <code class="inline">code</code> 计数错误的面板。整件事是一天的工作量，而一个智能体在生产中的可靠性大多恰恰出自这里——一个不会出现在任何架构图上、却决定着你画的那张图能不能活下来的层。</p>
+    </div>
   </div>
 </section>

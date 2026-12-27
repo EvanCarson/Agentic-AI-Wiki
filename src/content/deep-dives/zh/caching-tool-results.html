@@ -1,0 +1,105 @@
+<section class="phase">
+  <div class="phase-num">D16</div>
+  <div class="week">深入解析 · 架构与模式</div>
+  <h2>工具结果缓存一分钱模型账单都省不下，而它可能替你弄丢的，是一道权限边界。</h2>
+  <p class="goal">团队加上工具结果缓存，是指望复现提示词缓存那样的 token 节省，结果一分都没有：命中的载荷仍要按完整输入价重放进对话记录，因为模型横竖都得读一遍。工具缓存真正买到的，是工具本身的费用与延迟——而它可能悄悄让你付出的代价，是一次跨租户的信息泄露，因为那个最显而易见的缓存键（工具名加参数）恰恰漏掉了决定答案的那个字段：是谁在问。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>两种缓存共用一个词，而除此之外几乎没有共同之处。</h3>
+
+    <p>智能体循环里的"缓存"指的是两种机制，它们的键不同、归属不同、失败模式也不同。把它们分清楚，就是本文的全部：</p>
+
+    <ul>
+      <li><strong>提示词缓存</strong>住在厂商那一侧，以你请求的精确前缀为键，为模型已经处理过的 token 的重读打折。在 Claude API 上，截至 2026 年 12 月，一次缓存读取的价格是基础输入价的 0.1×——Claude Opus 5.6 与 Sonnet 5.6 上是 0.05×，Claude Fable 5.2 与 Mythos 5.2 上是 0.025×——而 5 分钟 TTL 的写入是 1.25×、1 小时 TTL 的写入是 2×。能撼动你模型账单的是这一种。见<a class="xref" href="/zh/deep-dives/architectures-and-patterns/context-caching-economics">上下文缓存经济学</a>。</li>
+      <li><strong>工具结果缓存</strong>住在你的 harness 里，以一个由你定义的调用为键，省掉的是<em>执行</em>工具这件事。它改变的是你付给搜索 API、沙箱和数据库的钱，以及这一步要花多久。它对你的 token 支出的改变是零，因为一次缓存命中照样会往对话记录里追加一个完整的 <code class="inline">tool_result</code> 块，而之后的每一步都要重读它。</li>
+    </ul>
+
+    <p>实际推论是一条定容规则：给一个工具加缓存，是因为这个工具慢或贵——按千次调用计费的网页搜索、按秒计费的沙箱、要跑九秒的报表查询——而绝不是因为结果大。结果大是 token 问题，而 token 问题的解法是让工具少返回一点，不是把同样的一大坨返回得更快。见<a class="xref" href="/zh/deep-dives/tool-capability-design/shaping-tool-results">塑形工具结果</a>。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>缓存键就是那道安全边界，而显而易见的那个键少了一个字段。</h3>
+
+    <p>直觉上的键是 <code class="inline">hash(tool_name, arguments)</code>。对于任何「答案取决于调用者」的工具来说，它都是错的——而在企业部署里，这样的工具占了大多数。<code class="inline">search_tickets(query="refund")</code> 为「以 Dana 身份行动的客服智能体」返回一组行，为「以 Sam 身份行动的」返回另一组，而一个只以参数为键的缓存，会把先跑的那个人的结果端给后问的那个人。</p>
+
+<pre class="standalone"><span class="c-cm"># The key is the question "who asked, with what authority, against what data"</span>
+<span class="c-kw">def</span> <span class="c-fn">cache_key</span>(call, ctx):
+    <span class="c-kw">return</span> <span class="c-fn">sha256</span>(<span class="c-fn">canonical_json</span>({
+        <span class="c-st">"tool"</span>:     call.name,
+        <span class="c-st">"args"</span>:     call.args,
+        <span class="c-st">"tenant"</span>:   ctx.tenant_id,          <span class="c-cm"># never share across tenants</span>
+        <span class="c-st">"subject"</span>:  ctx.principal_id,       <span class="c-cm"># the user the agent acts as</span>
+        <span class="c-st">"scopes"</span>:   <span class="c-fn">sorted</span>(ctx.scopes),      <span class="c-cm"># a re-grant must miss</span>
+        <span class="c-st">"schema"</span>:   TOOLS[call.name].version, <span class="c-cm"># a shape change must miss</span>
+    }))</pre>
+
+    <p>这个形状里落出四条规则。租户这一项没得商量，哪怕你确信工具在服务端会过滤，它也必须进键，因为缓存坐在过滤器<em>前面</em>。只要工具按用户解析权限，主体就必须进键——这和<a class="xref" href="/zh/deep-dives/retrieval-and-rag/permission-aware-retrieval">权限感知检索</a>是同一套论证，失败方式也一样。权限范围要进键，这样撤销一项授权才不会被一条还热着的条目化解。而工具的 schema 版本要进键，这样<a class="xref" href="/zh/operations/agentops/changing-a-tool-schema">改动工具 schema</a> 才不会把昨天的字段名递给模型。</p>
+
+    <div class="callout warn">
+      <p>共享的缓存同时也是一条侧信道。如果两个租户共用条目，一次调用的<em>延迟</em>就会泄露「最近是否有别人问过同一个问题」；对于 <code class="inline">lookup_customer(email=…)</code> 这类工具，这就是一台你并不打算公开的成员资格预言机。按租户分区，这条信道就关上了；见<a class="xref" href="/zh/concepts/cache-affinity">缓存亲和性</a>与<a class="xref" href="/zh/concepts/covert-channels">隐蔽信道</a>。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>哪些工具可以缓存，是你的决定，不是服务器的提示。</h3>
+
+    <p>MCP 服务器可以通过工具注解来宣告自己的行为——就是大家熟悉的 <code class="inline">readOnlyHint</code>、<code class="inline">idempotentHint</code>、<code class="inline">destructiveHint</code> 和 <code class="inline">openWorldHint</code> 这几个字段——而人很容易想直接从它们推导出可缓存性：只读且幂等，所以可以安全地缓存。2026 年 7 月 28 日的规范用一句话堵死了这条捷径："客户端必须（MUST）把工具注解视为不可信的，除非它们来自可信的服务器。"它们是「被描述之物」自己给出的提示。一个把写操作工具误标为只读的服务器，造成的与其说是缓存 bug，不如说是一次副作用的重放。</p>
+
+    <p>所以可缓存性这个决定住在你自己的工具注册表里，是你逐个工具断言的一项属性，默认值是「否」。三个问题决定它：</p>
+
+    <ul>
+      <li><strong>这次调用会改变什么吗？</strong>如果会，那就永不缓存，无论注解声称什么。见<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-annotations-and-trust">工具注解与信任</a>。</li>
+      <li><strong><em>t</em> 秒之前的结果现在还算正确答案吗？</strong>这是关于业务域的问题，不是关于工具的问题。一个汇率和一家公司的注册地址有着同样的只读外形，而合理 TTL 差了四个数量级。</li>
+      <li><strong>一个过期答案还救得回来吗？</strong>一条过期的搜索结果只是浪费一步。而一个过期的账户余额，被下一步拿去转了钱，就是一起事故——这正是把缓存硬塞进去之后的<a class="xref" href="/zh/deep-dives/agent-security/time-of-check-to-time-of-use">检查时刻与使用时刻</a>之间那道缝。</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>除非结果自己说出来，模型分不出缓存的答案和现取的答案。</h3>
+
+    <p>这是最让人意外的一种失败，因为 trace 里没有任何地方看起来不对。一个定价工具返回 <code class="inline">{"price": 41.20}</code>，harness 从十一分钟前写下的缓存里把它端了出来，于是模型写道"当前价格为 41.20 美元"——格式正确、语气笃定，而且错了十一分钟。模型没有任何办法知道这件事。它收到的每一个字段都写着"price"。</p>
+
+    <p>解法是把新鲜度做成载荷的一部分，而不是你基础设施的一部分，好让它抵达那个马上要下结论的推理者：</p>
+
+<pre class="standalone"><span class="c-cm"># The result tells the model what it is holding</span>
+{
+  <span class="c-st">"price"</span>: 41.20,
+  <span class="c-st">"currency"</span>: <span class="c-st">"USD"</span>,
+  <span class="c-st">"as_of"</span>: <span class="c-st">"2026-12-27T08:04:11Z"</span>,      <span class="c-cm"># when the upstream answered</span>
+  <span class="c-st">"served_from"</span>: <span class="c-st">"cache"</span>,              <span class="c-cm"># how you got it</span>
+  <span class="c-st">"max_age_s"</span>: 900                     <span class="c-cm"># what you promised</span>
+}</pre>
+
+    <p>接下来，工具描述里的两条指令就能把剩下的事做完：凡是引用本工具的数字，都要同时说出 <code class="inline">as_of</code> 时间；凡是要动钱的步骤之前，都要先调用 <code class="inline">refresh_price</code>。这就把一个不可见的基础设施决定，变成了一个模型能据以推理、审阅者能在 trace 里查证的可见决定。它也给了你一个诚实版本的「绕过」：在工具自身上开一个 <code class="inline">max_staleness_s</code> 参数，让模型在任务需要时自己要一次新鲜读取，而不是由你的 harness 去猜。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>读到自己刚写的，因为智能体同时也是写入方。</h3>
+
+    <p>一个在同一轮里先调 <code class="inline">update_ticket</code>、再调 <code class="inline">get_ticket</code> 的智能体，在一个幼稚的缓存下会读到自己刚刚替换掉的那个版本，于是断定自己的写入失败了，然后再写一遍。随之而来的循环看上去和一个不稳定的工具一模一样，而它实际上是一个缓存 bug；这件事常见到值得立一条规则：每个写操作工具都声明它会让哪些读键失效，harness 在成功之后、把结果返回给模型之前把它们清掉。</p>
+
+    <p>有三项细化在生产中对得起它们带来的复杂度，而且只有这三项：</p>
+
+    <ul>
+      <li><strong>否定结果要有自己的、短得多的 TTL。</strong>"无结果"很不适合缓存——它常常是一次瞬时上游故障披着空列表的外衣，而一条三十分钟的条目会把一分钟的坏运气变成半小时的「自信地答错」。</li>
+      <li><strong>要的是 single-flight，而不只是缓存。</strong>一次扇出若从八条并行分支发出同一个昂贵查询，就该只执行一次；通常这比缓存本身省得更多。见<a class="xref" href="/zh/deep-dives/multi-agent-systems/the-fan-out-tax">扇出税</a>。</li>
+      <li><strong>缓存状态就是运行状态。</strong>如果你为调试或评测去重放一条轨迹，而缓存还是热的，那你重放的就不是那次运行——见<a class="xref" href="/zh/operations/evaluation-and-observability/replay-testing-with-recorded-traces">用录制 trace 做重放测试</a>，并把缓存命中记进 trace，好让一次重放能被有意地复现出来。</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>该按什么顺序来建。</h3>
+
+    <p>顺序之所以重要，是因为便宜的那几步同时也消掉了大部分风险。先把键分区、带上版本；这要花掉一个下午，而且正是这一部分做错了会产出一起事故、而不只是一个慢智能体。然后逐工具声明可缓存性，默认为否，并让 TTL 来自业务域，而不是来自某个被人抄过来的配置默认值。再然后，给每个会被缓存的工具的结果形状加上 <code class="inline">as_of</code> 与 <code class="inline">served_from</code>，因为一个能看见自己证据年龄的智能体是可审计的，看不见的那个不是。做完这些，才去量命中率，而且要逐工具地量：一个全局数字会把「静态参考查询 90% 命中」和「用户专属查询 2% 命中」平均成一个数，而这个数对两者都说不出任何事情。</p>
+
+    <div class="callout tip">
+      <p>如果只带走一句：工具结果缓存是一项带成本收益的正确性功能，而不是一项带正确性风险的成本功能。以 <code class="inline">(tool, args, tenant, subject, scopes, schema_version)</code> 为键，把每个工具默认设为不可缓存，把 <code class="inline">as_of</code> 放进载荷，并让写操作工具去让自己写过的东西失效。如果你想撼动的是 token 账单，那完全是另一套机制——厂商那边的前缀缓存，读取 0.1× 甚至更低——而它奖励的是稳定的提示词排布，不是一个聪明的缓存。</p>
+    </div>
+  </div>
+</section>

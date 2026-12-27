@@ -1,0 +1,105 @@
+<section class="phase">
+  <div class="phase-num">D16</div>
+  <div class="week">Deep Dive · Architectures &amp; Patterns</div>
+  <h2>A tool-result cache saves none of your model bill, and the thing it can lose for you is a permission boundary.</h2>
+  <p class="goal">Teams add a tool-result cache expecting the token savings they got from prompt caching and get none: the cached payload is replayed into the transcript at full input price, because the model has to read it either way. What a tool cache actually buys is the tool's own cost and latency — and what it can quietly cost you is a cross-tenant disclosure, because the obvious cache key, tool name plus arguments, omits the one field that decided the answer: who was asking.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Two caches wear the same word and almost nothing else is shared.</h3>
+
+    <p>"Caching" in an agent loop names two mechanisms with different keys, different owners and different failure modes. Keeping them apart is the whole of this page:</p>
+
+    <ul>
+      <li><strong>The prompt cache</strong> lives at the provider, is keyed on an exact prefix of your request, and discounts re-reading tokens the model has already processed. On the Claude API as of December 2026 a cache read costs 0.1× the base input price — 0.05× on Claude Opus 5.6 and Sonnet 5.6, and 0.025× on Claude Fable 5.2 and Mythos 5.2 — against a 5-minute write at 1.25× and a 1-hour write at 2×. This is the one that moves your model bill. See <a class="xref" href="/deep-dives/architectures-and-patterns/context-caching-economics">context caching economics</a>.</li>
+      <li><strong>The tool-result cache</strong> lives in your harness, is keyed on a call you define, and skips <em>executing</em> the tool. It changes what you pay the search API, the sandbox and the database, and how long the step takes. It changes your token spend by zero, because a cache hit still appends a full <code class="inline">tool_result</code> block to the transcript, and every later step re-reads it.</li>
+    </ul>
+
+    <p>The practical consequence is a sizing rule. Cache a tool because the tool is slow or expensive — a web search billed per thousand calls, a sandbox billed per second, a report query that takes nine seconds — and never because the result is large. A large result is a token problem, and the fix for a token problem is to shrink what the tool returns, not to return the same bulk faster. See <a class="xref" href="/deep-dives/tool-capability-design/shaping-tool-results">shaping tool results</a>.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The cache key is the security boundary, and the obvious key is missing a field.</h3>
+
+    <p>The intuitive key is <code class="inline">hash(tool_name, arguments)</code>. It is wrong for every tool whose answer depends on the caller, which is most of them in an enterprise deployment. <code class="inline">search_tickets(query="refund")</code> returns one set of rows for a support agent acting as Dana and another for one acting as Sam, and a cache keyed on the arguments alone will serve whichever ran first to whoever asks second.</p>
+
+<pre class="standalone"><span class="c-cm"># The key is the question "who asked, with what authority, against what data"</span>
+<span class="c-kw">def</span> <span class="c-fn">cache_key</span>(call, ctx):
+    <span class="c-kw">return</span> <span class="c-fn">sha256</span>(<span class="c-fn">canonical_json</span>({
+        <span class="c-st">"tool"</span>:     call.name,
+        <span class="c-st">"args"</span>:     call.args,
+        <span class="c-st">"tenant"</span>:   ctx.tenant_id,          <span class="c-cm"># never share across tenants</span>
+        <span class="c-st">"subject"</span>:  ctx.principal_id,       <span class="c-cm"># the user the agent acts as</span>
+        <span class="c-st">"scopes"</span>:   <span class="c-fn">sorted</span>(ctx.scopes),      <span class="c-cm"># a re-grant must miss</span>
+        <span class="c-st">"schema"</span>:   TOOLS[call.name].version, <span class="c-cm"># a shape change must miss</span>
+    }))</pre>
+
+    <p>Four rules fall out of that shape. The tenant is non-negotiable and belongs in the key even when you are certain the tool filters server-side, because the cache sits <em>in front of</em> the filter. The subject belongs in the key whenever the tool resolves permissions per user, which is the same argument as <a class="xref" href="/deep-dives/retrieval-and-rag/permission-aware-retrieval">permission-aware retrieval</a> and fails the same way. Scopes belong in the key so that revoking an entitlement is not defeated by a warm entry. And the tool's schema version belongs in the key so that <a class="xref" href="/operations/agentops/changing-a-tool-schema">changing a tool schema</a> does not hand the model yesterday's field names.</p>
+
+    <div class="callout warn">
+      <p>A shared cache is also a side channel. If two tenants share entries, the <em>latency</em> of a call discloses whether somebody else recently asked the same question, and for a tool like <code class="inline">lookup_customer(email=…)</code> that is a membership oracle you did not mean to publish. Partition by tenant and the channel closes; see <a class="xref" href="/concepts/cache-affinity">cache affinity</a> and <a class="xref" href="/concepts/covert-channels">covert channels</a>.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Which tools may be cached is your decision, not the server's hint.</h3>
+
+    <p>MCP servers can advertise behaviour through tool annotations — the familiar <code class="inline">readOnlyHint</code>, <code class="inline">idempotentHint</code>, <code class="inline">destructiveHint</code> and <code class="inline">openWorldHint</code> fields — and it is tempting to derive cacheability straight from them: read-only and idempotent, therefore safe to cache. The specification of 28 July 2026 forecloses that shortcut in one sentence: "clients MUST consider tool annotations to be untrusted unless they come from trusted servers." They are hints from the thing being described. A server that mislabels a mutating tool as read-only does not cause a cache bug so much as a replay of a side effect.</p>
+
+    <p>So the cacheability decision lives in your own tool registry, as a property you assert per tool, with a default of "no". Three questions decide it:</p>
+
+    <ul>
+      <li><strong>Does the call change anything?</strong> If yes it is never cached, whatever the annotation claims. See <a class="xref" href="/deep-dives/tool-capability-design/tool-annotations-and-trust">tool annotations and trust</a>.</li>
+      <li><strong>Is a result from <em>t</em> seconds ago still a correct answer?</strong> This is a question about the domain, not the tool. A currency rate and a company's registered address have the same read-only shape and TTLs four orders of magnitude apart.</li>
+      <li><strong>Would a stale answer be recoverable?</strong> A stale search result costs a wasted step. A stale account balance, consumed by a step that then transfers money, is an incident — the <a class="xref" href="/deep-dives/agent-security/time-of-check-to-time-of-use">time-of-check-to-time-of-use</a> gap with a cache bolted into it.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The model cannot tell a cached answer from a live one unless the result says so.</h3>
+
+    <p>This is the failure that surprises people, because nothing in the trace looks wrong. A pricing tool returns <code class="inline">{"price": 41.20}</code>, the harness serves it from a cache written eleven minutes ago, and the model writes "the current price is $41.20" — correctly formatted, confidently worded, and wrong by eleven minutes. The model had no way to know. Every field it received said "price".</p>
+
+    <p>The fix is to make freshness part of the payload rather than part of your infrastructure, so that it reaches the reasoner that is about to make a claim:</p>
+
+<pre class="standalone"><span class="c-cm"># The result tells the model what it is holding</span>
+{
+  <span class="c-st">"price"</span>: 41.20,
+  <span class="c-st">"currency"</span>: <span class="c-st">"USD"</span>,
+  <span class="c-st">"as_of"</span>: <span class="c-st">"2026-12-27T08:04:11Z"</span>,      <span class="c-cm"># when the upstream answered</span>
+  <span class="c-st">"served_from"</span>: <span class="c-st">"cache"</span>,              <span class="c-cm"># how you got it</span>
+  <span class="c-st">"max_age_s"</span>: 900                     <span class="c-cm"># what you promised</span>
+}</pre>
+
+    <p>Two instructions in the tool description then do the rest: state the <code class="inline">as_of</code> time whenever you quote a figure from this tool, and call <code class="inline">refresh_price</code> before any step that commits money. That turns an invisible infrastructure decision into a visible one the model can reason about and a reviewer can audit in the trace. It also gives you the honest version of a bypass: a <code class="inline">max_staleness_s</code> parameter on the tool itself, so the model can ask for a fresh read when the task warrants one, rather than your harness guessing.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Read-your-own-writes, because the agent is also a writer.</h3>
+
+    <p>An agent that calls <code class="inline">update_ticket</code> and then <code class="inline">get_ticket</code> within the same turn will, with a naive cache, read the version it just replaced, conclude its own write failed, and write again. The loop that follows looks exactly like a flaky tool and is in fact a cache bug, and it is common enough to be worth a rule: every mutating tool declares the read keys it invalidates, and the harness clears them on success before the result returns to the model.</p>
+
+    <p>Three refinements earn their complexity in production, and only these three:</p>
+
+    <ul>
+      <li><strong>Negative results get their own, much shorter TTL.</strong> "No results" caches badly — it is frequently a transient upstream failure wearing an empty list, and a thirty-minute entry turns one bad minute into half an hour of a confidently wrong agent.</li>
+      <li><strong>Single-flight, not just caching.</strong> A fan-out that issues the same expensive query from eight parallel branches should execute it once; this is usually a larger saving than the cache itself. See <a class="xref" href="/deep-dives/multi-agent-systems/the-fan-out-tax">the fan-out tax</a>.</li>
+      <li><strong>Cache state is run state.</strong> If you replay a trajectory for debugging or evaluation against a warm cache, you are not replaying the run — see <a class="xref" href="/operations/evaluation-and-observability/replay-testing-with-recorded-traces">replay testing with recorded traces</a>, and record cache hits in the trace so a replay can be made to reproduce them deliberately.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>What to build, in order.</h3>
+
+    <p>The ordering matters because the cheap steps also remove most of the risk. Partition and version the key first; it costs an afternoon and it is the part that, done wrong, produces an incident rather than a slow agent. Then declare cacheability per tool with a default of no, and set TTLs from the domain rather than from a config default somebody copied. Then add <code class="inline">as_of</code> and <code class="inline">served_from</code> to every cached tool's result shape, because an agent that can see the age of its evidence is auditable and one that cannot is not. Only then measure the hit rate, and measure it per tool: a global number averages a 90% hit on a static reference lookup with a 2% hit on a user-specific query and tells you nothing about either.</p>
+
+    <div class="callout tip">
+      <p>If you take one thing: a tool-result cache is a correctness feature with a cost benefit, not a cost feature with a correctness risk. Key it on <code class="inline">(tool, args, tenant, subject, scopes, schema_version)</code>, default every tool to uncacheable, put <code class="inline">as_of</code> in the payload, and let mutating tools invalidate what they wrote. If you want the token bill to move, that is a different mechanism entirely — the provider's prefix cache, at 0.1× or better on reads — and it rewards a stable prompt layout rather than a clever cache.</p>
+    </div>
+  </div>
+</section>
