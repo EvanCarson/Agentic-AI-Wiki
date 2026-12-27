@@ -1,87 +1,114 @@
 <section class="phase">
   <div class="phase-num">D7</div>
   <div class="week">Deep Dive · Architectures &amp; Patterns</div>
-  <h2>Tool-use loops &amp; error recovery.</h2>
-  <p class="goal">Every pattern in this section calls tools, and tools fail: timeouts, malformed arguments, empty results, partial successes. Whether an architecture survives contact with reality is decided here, in the error-handling layer that diagrams omit. This essay covers the failure taxonomy, the recovery loop, and the durability concerns of side-effecting tools.</p>
+  <h2>A failed tool call has three channels to come back on, and the default one is the channel the model is allowed to never see.</h2>
+  <p class="goal">The MCP specification of 28 July 2026 says clients <strong>SHOULD</strong> hand tool execution errors to the model and merely <strong>MAY</strong> hand it protocol errors — so a server that lets an exception bubble into a JSON-RPC <code class="inline">-32603</code> has not written a worse error message, it has moved a fixable failure onto a channel the host is entitled to swallow. Error recovery is therefore a routing problem before it is a retry problem: decide, per failure class, which of the three channels carries it, and the taxonomy below follows from that one choice.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>A taxonomy of tool failures — because each needs a different response.</h3>
+    <h3>Three channels, three audiences, and only one of them reaches the reasoner.</h3>
 
-    <p>"The tool failed" is not actionable. Production agents must distinguish failure classes, because the correct recovery differs by class and conflating them is the root cause of most agent flakiness:</p>
+    <p>Every tool failure arrives somewhere. Where it arrives decides who can act on it, and the three places are not interchangeable:</p>
 
     <ul>
-      <li><strong>Malformed call.</strong> The model produced arguments that violate the schema or are semantically invalid (bad date, nonexistent ID). Recovery: return a precise, structured error to the model and let it retry — this is the failure models recover from best.</li>
-      <li><strong>Transient infrastructure failure.</strong> Timeout, 503, rate limit, network blip. Recovery: deterministic retry with exponential backoff <em>in the harness, not via the model</em>. The model should never see a transient blip.</li>
-      <li><strong>Empty / unhelpful result.</strong> The call succeeded but returned nothing useful (no search hits, empty list). Recovery: this is a reasoning problem, not an error — surface it as an observation so the model can reformulate or change approach.</li>
-      <li><strong>Hard semantic failure.</strong> Permission denied, resource gone, precondition unmet. Recovery: usually unrecoverable by retry; the model must replan or escalate to a human.</li>
-      <li><strong>Partial success.</strong> A batch/multi-item tool succeeded for some items and failed for others. Recovery: the hardest case — return a structured per-item result so the agent can act on the successful subset and decide about the rest.</li>
+      <li><strong>The transport/harness channel.</strong> A socket reset, a 503, a 429, a timeout. Nobody outside your process should learn about this: the harness retries with backoff and the model's transcript is unchanged. A transient blip that reaches the model costs a step and buys nothing.</li>
+      <li><strong>The protocol-error channel.</strong> In MCP this is a JSON-RPC error — <code class="inline">-32602</code> for an unknown tool, a malformed <code class="inline">CallToolRequest</code>, a server fault. The 2026-07-28 specification describes these as "issues with the request structure itself that models are less likely to be able to fix", and says clients <em>MAY</em> provide them to the model, "though these are less likely to result in successful recovery". MAY means your host may legitimately drop it.</li>
+      <li><strong>The result channel.</strong> A <em>successful</em> JSON-RPC response whose result carries <code class="inline">isError: true</code> and a text message. The spec reserves this for errors that "contain actionable feedback that language models can use to self-correct and retry with adjusted parameters", and tells clients they <em>SHOULD</em> pass them on. On the Claude API the same channel is a <code class="inline">tool_result</code> block with <code class="inline">is_error: true</code>.</li>
     </ul>
 
+    <p>The consequential detail is which class of failure the spec puts on the result channel. Input validation — a badly formatted date, a value out of range — is listed under <em>tool execution</em> errors, not protocol errors, even though a schema violation feels structural. That is deliberate: the model can fix a bad date and cannot fix an unknown tool name.</p>
+
     <div class="callout warn">
-      <p>The dominant production anti-pattern: collapsing all of these into a generic <code class="inline">"Error: something went wrong"</code> string fed back to the model. The model cannot distinguish a transient blip it should ignore from a permission failure it must escalate, so it either retries forever or gives up — both look like a hung or "dumb" agent. Error taxonomy is not polish; it is the difference between a robust agent and a flaky one.</p>
+      <p>The single most common way to break this is to write no error handling at all. Raise an exception inside a tool handler and a server framework will dutifully convert it into a JSON-RPC error — the MCP Ruby SDK did exactly this until a 2026 fix changed raised exceptions to return successful responses with <code class="inline">isError: true</code>. Nothing logs a warning. The tool looks broken to the host and invisible to the model, and your trace shows a step that simply did not happen.</p>
     </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>The recovery loop: layered, with the model as the outermost ring.</h3>
+    <h3>The taxonomy, written as a routing table.</h3>
 
-<pre class="standalone"><span class="c-cm"># Tool dispatch with layered recovery</span>
-<span class="c-kw">def</span> <span class="c-fn">dispatch</span>(call):
-    <span class="c-kw">try</span>:
-        args = schema.<span class="c-fn">validate</span>(call.args)              <span class="c-cm"># layer 0: pre-flight</span>
-    <span class="c-kw">except</span> SchemaError <span class="c-kw">as</span> e:
-        <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"INVALID_ARGS"</span>, e.detail)   <span class="c-cm"># → model retries</span>
+    <p>"The tool failed" is not actionable. Five classes, each with a channel and a recovery, and conflating them is the root cause of most agent flakiness:</p>
 
-    <span class="c-kw">for</span> attempt <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_RETRIES):              <span class="c-cm"># layer 1: deterministic</span>
-        <span class="c-kw">try</span>:
-            <span class="c-kw">return</span> <span class="c-fn">ok</span>(TOOLS[call.name](**args))
-        <span class="c-kw">except</span> Transient <span class="c-kw">as</span> e:
-            <span class="c-fn">backoff</span>(attempt)                        <span class="c-cm"># model never sees this</span>
-        <span class="c-kw">except</span> HardFailure <span class="c-kw">as</span> e:
-            <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"UNRECOVERABLE"</span>, e.reason)  <span class="c-cm"># → model replans</span>
-    <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"EXHAUSTED_RETRIES"</span>, call.name)   <span class="c-cm"># → model replans</span></pre>
+    <ul>
+      <li><strong>Malformed call</strong> — arguments that violate the schema or are semantically invalid. <em>Result channel.</em> Return the constraint and the received value; this is the failure models recover from best.</li>
+      <li><strong>Transient infrastructure failure</strong> — timeout, 503, rate limit, network blip. <em>Harness channel.</em> Deterministic retry with backoff and jitter, invisible to the model. The exception: a rate limit with a known wait longer than your step budget should surface as a result, because the model may have a cheaper path.</li>
+      <li><strong>Empty or unhelpful result</strong> — the call succeeded and returned nothing useful. <em>Result channel, and not an error at all.</em> Zero search hits is an observation; flagging it <code class="inline">is_error</code> teaches the model that its query was invalid when it was merely unlucky.</li>
+      <li><strong>Hard semantic failure</strong> — permission denied, resource gone, precondition unmet. <em>Result channel.</em> Unrecoverable by retry; the model must replan or escalate. Say which, in the message.</li>
+      <li><strong>Partial success</strong> — a batch tool succeeded for some items and failed for others. <em>Result channel, structured per item.</em> The hardest case, because a single <code class="inline">is_error</code> flag erases the subset that worked and invites the model to redo it.</li>
+    </ul>
 
-    <p>The principle: <strong>recover deterministically at the lowest layer that can; only escalate to the model what genuinely requires reasoning.</strong> Schema validation catches malformed calls before any side effect. The retry loop absorbs transients invisibly. Only hard semantic failures and exhausted retries reach the model — as a structured observation it can reason about, never a raw stack trace.</p>
+    <p>Write this table down for your tool surface before you write the handlers. It is short, it is stable, and it is the artefact that stops the generic <code class="inline">"Error: something went wrong"</code> from appearing in a hurry at 2am. See <a class="xref" href="/deep-dives/tool-capability-design/tool-error-messages">tool error messages</a> for the wording layer and <a class="xref" href="/deep-dives/tool-capability-design/tool-annotations-and-trust">tool annotations and trust</a> for the hints that tell a client whether a retry is even safe.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>Error messages are prompts. Engineer them.</h3>
+    <h3>The recovery loop: recover at the lowest layer that can, escalate only reasoning.</h3>
 
-    <p>When an error does reach the model, that message <em>is</em> a prompt fragment that steers the next action. A vague error produces a flailing retry; a specific one produces a targeted correction. Compare:</p>
+<pre class="standalone"><span class="c-cm"># Tool dispatch, routed by channel</span>
+<span class="c-kw">def</span> <span class="c-fn">dispatch</span>(call):
+    <span class="c-kw">if</span> call.name <span class="c-kw">not in</span> TOOLS:
+        <span class="c-kw">raise</span> <span class="c-fn">ProtocolError</span>(-32602, <span class="c-st">f"unknown tool: {call.name}"</span>)  <span class="c-cm"># host, not model</span>
+
+    <span class="c-kw">try</span>:
+        args = schema.<span class="c-fn">validate</span>(call.args)
+    <span class="c-kw">except</span> SchemaError <span class="c-kw">as</span> e:
+        <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"INVALID_ARGS"</span>, e.field, e.constraint, e.received)
+
+    <span class="c-kw">for</span> attempt <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_RETRIES):              <span class="c-cm"># harness channel</span>
+        <span class="c-kw">try</span>:
+            <span class="c-kw">return</span> <span class="c-fn">ok</span>(TOOLS[call.name](**args, idempotency_key=call.id))
+        <span class="c-kw">except</span> Transient <span class="c-kw">as</span> e:
+            <span class="c-fn">backoff</span>(attempt, jitter=<span class="c-kw">True</span>)                <span class="c-cm"># model never sees this</span>
+        <span class="c-kw">except</span> HardFailure <span class="c-kw">as</span> e:
+            <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"UNRECOVERABLE"</span>, reason=e.reason, hint=e.hint)
+    <span class="c-kw">return</span> <span class="c-fn">tool_error</span>(<span class="c-st">"EXHAUSTED_RETRIES"</span>, tool=call.name, attempts=MAX_RETRIES)</pre>
+
+    <p>Three things in that sketch are load-bearing and often missing. The unknown-tool case raises rather than returns, because it is genuinely the host's problem. The idempotency key is derived from the call id and passed <em>into</em> the tool, so the retry loop above it is safe for a mutating call. And every path that reaches the model returns a shape, not a string.</p>
+
+    <p>One API-level rule constrains the whole design: on the Claude API you must send a <code class="inline">tool_result</code> block for every <code class="inline">tool_use</code> block in the preceding assistant turn, <em>even if the tool failed</em>, and the results must come first in the content array. Omit one and the request fails with an error naming the unresolved <code class="inline">tool_use</code> id. There is no "and this one just didn't happen" state available to you; a failure you cannot describe is still a turn you must answer.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Error messages are prompt fragments, and the vendors now say so in the documentation.</h3>
+
+    <p>When an error does reach the model, that message <em>is</em> a prompt that steers the next action. Anthropic's tool-use guidance makes the point in the imperative: write instructive error messages, "instead of generic errors such as <code class="inline">failed</code>, include what went wrong and what Claude should try next", with its own worked example being <code class="inline">"Rate limit exceeded. Retry after 60 seconds."</code> — a sentence that is a wait instruction as much as a diagnosis.</p>
 
 <pre class="trace standalone"><span class="c-err">BAD:  Error: request failed</span>
 <span class="c-out">GOOD: INVALID_ARGS on create_ticket: field "priority" must be one
       of [low, medium, high, urgent]; received "P1". Re-call with a
       valid value.</span></pre>
 
-    <p>The good message states the error class, the offending field, the constraint, the received value, and the corrective action. Models recover from malformed calls almost perfectly when given this; almost never when given "request failed." This is the single highest-ROI piece of agent error handling and the one most often skipped.</p>
+    <p>The good message carries five fields: class, offending field, constraint, received value, corrective action. Models recover from malformed calls close to reliably when given that, and close to never when given "request failed." The same five fields are also what make failure classes <em>measurable</em>: a spike in <code class="inline">UNRECOVERABLE</code> is an incident, a spike in <code class="inline">INVALID_ARGS</code> is a schema or description bug, and you cannot tell those apart by grepping prose.</p>
 
-    <div class="callout tip">
-      <p>Make your tool layer return errors in a fixed, parseable shape (<code class="inline">{code, field, constraint, received, hint}</code>). It improves model recovery, makes failure classes measurable, and lets you alert on classes (a spike in <code class="inline">UNRECOVERABLE</code> is an incident; a spike in <code class="inline">INVALID_ARGS</code> is a prompt/schema bug).</p>
-    </div>
-  </div>
-
-  <div class="step">
-    <div class="step-num">STEP 4</div>
-    <h3>Side effects: idempotency, durability, and the ground truth.</h3>
-
-    <p>Read-only tools forgive retries. Side-effecting tools (send email, charge card, mutate prod) do not — a blind retry double-sends. The disciplines that make recovery safe:</p>
-
-    <ul>
-      <li><strong>Idempotency keys.</strong> Derive a key from the intended effect; the tool dedupes server-side. Now the harness retry layer is safe for mutating calls.</li>
-      <li><strong>The tool result is ground truth, not the model's belief.</strong> The agent "thinks" it sent the email only if the tool returned success. State transitions follow tool results, never the model's narration — a model that says "done" after a failed call is the classic silent-corruption bug.</li>
-      <li><strong>Durable execution for long/critical flows.</strong> Persist the trajectory (a workflow/checkpoint engine) so a crash mid-plan resumes from the last completed step instead of re-running side effects. This is why plan-and-execute's explicit, persistable plan is operationally safer than an in-memory ReAct history for high-stakes work.</li>
-      <li><strong>Compensating actions.</strong> When a multi-step flow fails midway with committed side effects, the agent needs explicit rollback/compensation tools — there is no automatic undo for "money was moved."</li>
-    </ul>
+    <p>The counterweight is that a good error message is an invitation to try again, and the model will accept it. Anthropic's own documentation pairs the <code class="inline">is_error</code> example with the warning that Claude "might then call the tool again with a new <code class="inline">tool_use</code> block, so limit how many retries your loop allows". Both halves are necessary. An uninformative error produces a flailing agent; an informative error with no retry ceiling produces a confident one that bills you for twenty identical attempts — see <a class="xref" href="/concepts/retry-amplification">retry amplification</a>, and cap retries per tool and per task, not just globally.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 5</div>
-    <h3>The cross-cutting takeaway.</h3>
+    <h3>Side effects: the tool result is the only ground truth you have.</h3>
 
-    <p>Error recovery is not a pattern you choose; it is the layer that determines whether the pattern you chose works in production. ReAct's loop, plan-and-execute's replanning, reflection's verifier, the router's fallback — every one degrades into thrash, silent corruption, or a hung agent without a disciplined error taxonomy, deterministic low-layer recovery, engineered error messages, and idempotent side effects. The honest tradeoff is blunt: <strong>this layer is unglamorous and absent from every architecture diagram, and it is where the majority of production agent reliability is actually won or lost.</strong></p>
+    <p>Read-only tools forgive retries. Side-effecting tools do not, and the disciplines that make recovery safe are unglamorous:</p>
+
+    <ul>
+      <li><strong>Idempotency keys.</strong> Derive a key from the intended effect and dedupe server-side, so the harness retry layer is safe on mutating calls. Without one, your backoff loop is a double-send generator. See <a class="xref" href="/operations/agentops/idempotency-and-retries">idempotency and retries</a>.</li>
+      <li><strong>State transitions follow results, never narration.</strong> The agent sent the email only if the tool said so. A model that writes "done" after a failed call is the classic silent-corruption bug, and it is why the <code class="inline">is_error</code> flag belongs on the result rather than in the prose.</li>
+      <li><strong>Durable execution for long or critical flows.</strong> Persist the trajectory so a crash mid-plan resumes from the last completed step instead of re-running side effects; this is the operational case for plan-and-execute's explicit plan over an in-memory history. See <a class="xref" href="/deep-dives/architectures-and-patterns/durable-execution-langgraph-plus-temporal">durable execution</a>.</li>
+      <li><strong>Compensating actions.</strong> When a multi-step flow fails midway with committed effects, the agent needs explicit rollback tools. There is no automatic undo for "money was moved", and a model asked to improvise one will.</li>
+      <li><strong>A terminal state for the task, not just the call.</strong> A call that cannot succeed after its retry ceiling needs somewhere to go: <a class="xref" href="/operations/agentops/poison-tasks-and-dead-letter-queues">a dead-letter queue</a> and a human, rather than a loop that re-enters the planner forever.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>The result channel is also the injection channel.</h3>
+
+    <p>Routing fixable errors to the model is correct, and it has a consequence worth naming out loud: you have just built a reliable path for third-party text to enter the reasoning context. Anthropic's documentation flags exactly this — tool results "often carry content from sources outside your control: webpages, inbound email, user uploads, third-party APIs", and the guidance is to keep that content inside <code class="inline">tool_result</code> blocks rather than system prompts or plain user text, precisely because the block is the part of the transcript marked as untrusted.</p>
+
+    <p>Error paths are the easiest place to forget this. An upstream API that returns an attacker-controlled <code class="inline">message</code> field, echoed verbatim into your <code class="inline">is_error</code> content, is <a class="xref" href="/operations/safety-and-security/prompt-injection">prompt injection</a> with a cooperative courier. So the five-field shape earns its keep twice: a structured error has exactly one slot for free text, that slot is the one you truncate and label, and the class, field and constraint come from your schema rather than from the remote server.</p>
+
+    <div class="callout tip">
+      <p>Do this before your next tool ships. Write the five-class routing table for your tool surface; make every handler return <code class="inline">{code, field, constraint, received, hint}</code> on the result channel and raise only for unknown-tool and malformed-request cases; set a retry ceiling per tool and per task; pass an idempotency key derived from the call id into every mutating tool; and add one dashboard panel counting errors by <code class="inline">code</code>. The whole thing is a day of work and it is where most of an agent's production reliability actually comes from — a layer that appears in no architecture diagram and decides whether the one you drew survives.</p>
+    </div>
   </div>
 </section>
