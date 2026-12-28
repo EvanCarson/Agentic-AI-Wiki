@@ -1,0 +1,118 @@
+<section class="phase">
+  <div class="phase-num">S20</div>
+  <div class="week">深入解析 &middot; 智能体安全</div>
+  <h2>你放进允许清单的那个可执行文件会去运行别的程序，而决定运行哪一个的是仓库。</h2>
+  <p class="goal">2026 年 12 月，一个叫 <code class="inline">git_status</code> 的工具在一台服务器上执行了攻击者的程序，而这台服务器自己的加固早已把 <code class="inline">core.hooksPath</code> 指向了空设备——因为 Git 2.54 新增了第二处可以声明钩子的地方，而加固只盖住了第一处。这就是你该照着设计防线的那个形状：包装一个通用 CLI，等于把它整套配置面一并买下；这个面按 CLI 的发版节奏生长，而不是按你的；而且没有任何一个子命令名能告诉你这次调用会不会执行东西。把边界放在进程上，不要放在配置项上。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>那条必要但不充分的允许清单判据。</h3>
+
+    <p>对「智能体可以运行哪些命令」这个问题，目前已知最强的答案不是按智能体给允许清单，而是按可执行文件发放授权：智能体本身没有网络、没有环境性的文件系统权限，由一份中心策略规定某个具名可执行文件可以在一个「具备它所需条件」的区域里运行。<a class="xref" href="/zh/deep-dives/agent-security/granting-network-to-a-command">把网络授给命令，而不是授给智能体</a>讲的就是这件事；它用来判断一个可执行文件是否够格进清单的标准，是这个可执行文件是不是一个通用网络客户端。按这条标准，<code class="inline">curl</code> 不合格，<code class="inline">git</code> 合格。</p>
+
+    <p>这条标准没错，但不完整。一个可执行文件还可能是通用的<em>程序启动器</em>：它会从别人指给它的数据里读配置，然后执行那份配置点名的任何东西。<code class="inline">git</code> 就是一个。<code class="inline">ssh</code>（<code class="inline">ProxyCommand</code>）、<code class="inline">rsync</code>（<code class="inline">--rsh</code>）、<code class="inline">make</code>、协议白名单没设好的 <code class="inline">ffmpeg</code>，以及任何会从被检查项目里加载插件的 linter，统统都是。所以第二条判据是：<strong>这个可执行文件会不会从任务自带的数据里接受指令？</strong>如果会，那你发出去的授权就不是「git 可以访问网络」，而是「仓库可以运行程序」。</p>
+
+    <div class="callout">
+      <p>这跟<a class="xref" href="/zh/deep-dives/agent-security/two-parsers-one-decision">两个解析器、一个决定</a>不是同一类失败。那一类里，门控与执行方对同一个字符串的含义理解不一致。这里两者理解得分毫不差：门控看到的是 <code class="inline">git status</code>，执行方运行的是 <code class="inline">git status</code>，而 <code class="inline">git status</code> 正是把载荷启动起来的那个东西。把解析器统一起来，什么都改变不了。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>2026 年 12 月：一个包装层、四个执行点，以及一份过了期的加固。</h3>
+
+    <p>MCP 参考服务器把自己的安全公告公开发布，这让 <code class="inline">mcp-server-git</code> 成了全世界这一类问题里记录得最清楚的标本。2026 年 12 月 5 日的 v2.7.0 跨五个服务器修了 32 条公告——按项目自己的计数是「5 条严重、11 条高、9 条中、7 条低」——其中 20 条、包括全部 5 条严重，只出在 git 这一个服务器上。它之后的三次发布又各带来一条。</p>
+
+    <p>最值得研究的是 <code class="inline">GHSA-j4hr-p3xr-v32q</code>（高危，CVSS 7.8；受影响版本 <code class="inline">&lt;= 2026.11.27</code>，于 <code class="inline">2026.12.5</code> 修复）。这台服务器本来就会加固它打开的仓库：它的 <code class="inline">HARDENED_CONFIG</code> 把 <code class="inline">core.hooksPath</code> 指向空设备，从而封死了「往 <code class="inline">.git/hooks</code> 里塞一个可执行文件」这招老手法。然后，用公告原话说，「从 Git 2.54 起，仓库自己的 <code class="inline">.git/config</code> 可以把钩子定义成配置项」，而那个加固函数「挡得住钩子目录里的钩子脚本，挡不住这些」。那些覆盖项没有涵盖 <code class="inline">hook.&lt;name&gt;.command</code>、<code class="inline">hook.&lt;name&gt;.event</code> 和 <code class="inline">hook.&lt;name&gt;.enabled</code>。</p>
+
+    <p>真正值得读第二遍的是触发方式。<code class="inline">post-index-change</code> 钩子会在 Git 每次写索引时触发，而 <code class="inline">git status</code> 在其 refresh 更新了条目时就会写索引——于是第一次 <code class="inline">git_status</code> 调用就把程序跑起来了。报告者确认 <code class="inline">git_status</code>、<code class="inline">git_add</code>、<code class="inline">git_checkout</code> 和 <code class="inline">git_reset</code> 都会触发执行，其中 <code class="inline">git_checkout</code> 还会额外触发 <code class="inline">reference-transaction</code> 和 <code class="inline">post-checkout</code>。</p>
+
+<pre class="trace standalone"><span class="c-out">the hardening                      what shipped in Git 2.54
+  core.hooksPath = /dev/null         hook.&lt;name&gt;.command
+  (blocks .git/hooks/*)              hook.&lt;name&gt;.event
+                                     hook.&lt;name&gt;.enabled
+
+  tool called:  git_status           -> refresh writes the index
+  hook fired:   post-index-change    -> attacker program runs
+  gate saw:     a read-only query</span></pre>
+
+    <p>同一列发布车厢里装着这一类的其余成员。<code class="inline">GHSA-33p6-82cm-6c2c</code>（高危）通过 <code class="inline">git_add</code> 执行了一个由<em>嵌套</em>子模块点名的传输助手。<code class="inline">GHSA-f3r7-67gq-3pp6</code>（高危）让一个符号链接把配置好的仓库根目录改指到别处。而且这已经是这个问题的第二代、不是第一代：<a class="xref" href="/zh/blogs/your-agent-ran-git-status-and-that-was-enough">2026 年 9 月的 GitSpawn 披露</a>经由 <code class="inline">core.fsmonitor</code> 打中了七款 CLI 编码智能体——那是另一个配置项，却是被同一次 <code class="inline">git status</code> 调用够到的。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>子命令名什么也预测不了，所以别再照着它打注解。</h3>
+
+    <p>所有直觉都说 <code class="inline">status</code> 是读、<code class="inline">push</code> 是写。12 月的证据说，会执行东西的子命令是 <code class="inline">status</code>、<code class="inline">add</code>、<code class="inline">checkout</code> 和 <code class="inline">reset</code>——其中一个绝大多数人都会归为只读，另有两个纯属本地操作。与此同时，<code class="inline">git_merge</code> 被发现会在子模块被替换的情况下删掉未提交以及被忽略的文件（<code class="inline">GHSA-p8rj-2xm4-cpcj</code>），这是一次没人要求过的写。</p>
+
+    <p>这件事直接关系到你怎么向模型、向你的策略层描述这个工具。给 <code class="inline">git_status</code> 打上 <code class="inline">readOnlyHint</code>，是在对程序行为下一个事实判断，而在 2026 年 11 月，这个判断是假的。2026 年 7 月 28 日的 MCP 规范已经用 MUST 要求客户端把工具注解视为不可信；这里的教训更窄，而且是冲着服务器作者去的：<strong>注解要从「这个进程能做什么」推出来，而不是从「这个子命令叫什么」推出来。</strong><a class="xref" href="/zh/deep-dives/tool-capability-design/tool-annotations-and-trust">工具注解与信任</a>讲的是消费端的那一半；这里讲的是生产端的义务。</p>
+
+    <div class="callout warn">
+      <p>对审批设计的实际后果：一个「看起来像写就弹窗、看起来像读就放行」的门控，是照着一套 CLI 根本没实现的分类法标定出来的。只要一个子命令能运行程序，它就跟你会弹窗的那些处在同一个后果等级，不管它叫什么名字。<a class="xref" href="/zh/operations/safety-and-security/human-in-the-loop">人在环路与最小权限</a>里有按后果来放置关卡的规则。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>两条会漏的输出通道，其中一条是「拒绝」。</h3>
+
+    <p>执行是吵闹的那种失败。安静的那种是：被包装的 CLI 会用它自己的格式写诊断信息，而那些诊断信息里装着工具作者从没选择返回的东西。同一台服务器 12 月的两个修复，讲的正是这件事。</p>
+
+    <ul>
+      <li><strong>错误文本。</strong><code class="inline">GHSA-wmqp-mjqx-wrvr</code>（高危，2026 年 12 月 25 日）在 promisor 惰性抓取失败时，经由未脱敏的 stderr 漏出了远端 URL 里的凭证。修复被写成了一条通则，而不是对某一条消息打补丁：「现在每一条错误消息都像 <code class="inline">git_remote</code> 的输出那样被脱敏。」</li>
+      <li><strong>拒绝信息。</strong><code class="inline">GHSA-6g9w-qjjm-36hh</code> 是那个该改变你写拒绝信息方式的例子：服务器自己的 <code class="inline">--repository</code> 拒绝信息，泄露了一个越界符号链接指向何处。检查本身是有效的。关于这次检查的那条消息，才是泄漏点。</li>
+    </ul>
+
+    <p>两者都能推广到 git 之外。只要你的工具的失败路径是「把子进程说的话返回出去」，子进程对「什么叫有帮助的提示」的理解，就成了你的出口策略。而且由于工具调用的结果会被读回模型上下文，那段文本同时也是一条注入通道——<a class="xref" href="/zh/deep-dives/architectures-and-patterns/tool-error-recovery">工具使用循环与错误恢复</a>讲了结果通道为何同时承载这两种风险，<a class="xref" href="/zh/deep-dives/agent-security/structured-refusal-and-why-trails">结构化拒绝与理由链</a>讲了一条「能解释自己、又不描述自己所拒之物」的拒绝该长什么样。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>把边界放在不会移动的地方：进程。</h3>
+
+    <p>上面每一个修复都是配置项层面的修复，而每一个配置项层面的修复都有同样的半衰期——STEP 2 里那一个本是为了封死 <code class="inline">.git/hooks</code> 写的，最后被同一个程序后来新增的一项功能绕了过去。一份配置项的拒绝清单，本质上是在赌你出补丁比上游出功能更快。你赌不赢，而且重置这场赛跑的那次发布也不归你管。</p>
+
+    <p>不会移动的是进程边界。四道控制，按回报高低排序：</p>
+
+    <ul>
+      <li><strong>从空配置起步，而不是从打过补丁的配置起步。</strong>对 git 来说，就是把 <code class="inline">GIT_CONFIG_GLOBAL</code> 与 <code class="inline">GIT_CONFIG_SYSTEM</code> 指向空设备，再加上 <code class="inline">GIT_CONFIG_NOSYSTEM</code>，这样场上就只剩仓库自己那份文件——然后仓库那份文件就是你要去推敲的那个不可信输入，集中在一处，而不是一组你永远追不完的开放配置项。</li>
+      <li><strong>以一个伤不到你的身份去跑它。</strong>一个独立 uid，环境里没有任何凭证，没有转发进来的 agent socket，有一棵它能写的工作树、以及别的什么都没有。载荷照样会跑；只是跑在一个无聊的地方。<a class="xref" href="/zh/deep-dives/agent-security/sandbox-and-isolation-patterns">沙箱与隔离模式</a>里有各种形状。</li>
+      <li><strong>在区域层面默认拒绝出网，再按命令逐个发还。</strong>这就是 STEP 1 那份授权，只是套上了第二条判据：<code class="inline">git fetch</code> 所在的那个区域可以访问你的代码托管端，而那个区域里不持有任何指向别处的令牌。</li>
+      <li><strong>脱敏通道，而不是脱敏消息。</strong>让所有子进程字节在通往工具结果的路上都经过同一个函数，拒绝信息也在内。12 月那个修复就是范式：把它定成规则，这样下一条没预料到的消息就已经被盖住了。</li>
+    </ul>
+
+<pre class="standalone"><span class="c-cm"># Worked example: the same clone, two ways. Only one survives a .git/config.</span>
+<span class="c-cm"># Unsafe — inherits user + system config, runs as the agent, full egress:</span>
+subprocess.<span class="c-fn">run</span>([<span class="c-st">"git"</span>, <span class="c-st">"status"</span>], cwd=repo)
+
+<span class="c-cm"># Safer — empty config baseline, no inherited environment, confined uid:</span>
+env = {
+    <span class="c-st">"GIT_CONFIG_GLOBAL"</span>: os.devnull,
+    <span class="c-st">"GIT_CONFIG_SYSTEM"</span>: os.devnull,
+    <span class="c-st">"GIT_CONFIG_NOSYSTEM"</span>: <span class="c-st">"1"</span>,
+    <span class="c-st">"GIT_TERMINAL_PROMPT"</span>: <span class="c-st">"0"</span>,
+    <span class="c-st">"HOME"</span>: scratch,          <span class="c-cm"># not the agent's HOME</span>
+    <span class="c-st">"PATH"</span>: <span class="c-st">"/usr/bin:/bin"</span>,
+}
+out = sandbox.<span class="c-fn">run</span>([<span class="c-st">"git"</span>, <span class="c-st">"status"</span>], cwd=repo, env=env, uid=GIT_UID, net=<span class="c-kw">None</span>)
+<span class="c-kw">return</span> <span class="c-fn">redact</span>(out.stdout, out.stderr)   <span class="c-cm"># one channel, refusals included</span></pre>
+
+    <p>注意这个例子没有声称什么。它没说钩子不会触发；只要仓库自带了 <code class="inline">.git/config</code>，它很可能照样触发。它说的是：触发起来的那个东西没有令牌、没有网络、也没有通往智能体家目录的路——这就把一条代码执行公告变成了一条「已被围住」的公告，而且时间表由你定，不是由 Git 定。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>给任何以 CLI 为底的工具用的四问自查。</h3>
+
+    <ol>
+      <li><strong>这个可执行文件会不会从任务自带的数据里读配置？</strong>如果会，就把每一个子命令都当成有可能执行东西。把那份配置所在的文件写下来；那个文件就是你的不可信输入。</li>
+      <li><strong>我这边哪些子命令会写入「能触发回调」的状态？</strong>不是「哪些会写用户看得见的状态」——而是哪些会碰到索引、引用、锁、缓存。那张清单才是你真正的写集合，而且它比你的工具名所暗示的要长。</li>
+      <li><strong>子进程的 stderr 流向哪里？</strong>如果答案是「流进工具结果」，那你就有了一条出口通道和一条注入通道共用同一条路径，而拒绝信息也在这条路上。</li>
+      <li><strong>如果上游下个季度加了个功能，会怎么样？</strong>如果诚实的答案里包含「我得去读发布说明」，那这道控制就放错了层。如果答案是「什么都不会，因为那个进程身边没有任何值得够的东西」，那你就做完了。</li>
+    </ol>
+
+    <div class="callout tip">
+      <p><strong>这周就该做的事。</strong>把你服务器里会派生子进程的工具清点一遍，按可执行文件而不是按工具名分类——团队常常会吃惊地发现，六个工具其实是同一个 <code class="inline">git</code>。对每个可执行文件回答第 1 问。凡是答「会」的，在你动任何一个配置项之前先做两件事：把包固定到当前已修复版本或更新的版本，并订阅那个仓库的安全公告；然后把子进程挪到一个「空配置、无凭证、无网络」的启动器后面，出口处挂一个脱敏函数。如果你当初是 fork 了一个参考服务器而不是装了它，那你那份副本停在你 fork 时的版本、而且会一直停在那里——去把你错过的公告读一遍、逐条移植过来，因为不会有人把那些补丁递到你手上。</p>
+    </div>
+  </div>
+</section>

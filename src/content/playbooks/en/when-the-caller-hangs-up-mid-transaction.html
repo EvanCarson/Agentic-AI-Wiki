@@ -1,0 +1,144 @@
+<section class="phase">
+  <div class="phase-num">V32</div>
+  <div class="week">Playbook &middot; Voice &amp; Realtime Agents</div>
+  <h2>A hangup does not tell you the task ended. It tells you the channel you would have confirmed it on is gone.</h2>
+  <p class="goal">LiveKit's protocol enumerates seventeen reasons a participant can leave a session and exactly one of them, <code class="inline">CLIENT_INITIATED</code>, means the human chose to go — so any code that branches on "disconnected" has collapsed seventeen outcomes into one and will treat an abandoned call and a dead media path identically. Everything that matters about a mid-transaction hangup is decided before the phone rings: which side of the disconnect each side effect sits on, and whether the caller can finish the thing without you.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Three states, and the one everybody omits.</h3>
+
+    <p>When the line drops in the middle of "yes, change my address to—", the work is in one of three states, and your job is to make sure a human can tell which.</p>
+
+    <ul>
+      <li><strong>Committed.</strong> The write landed and the caller is entitled to it whether or not they heard you say so. The only remaining duty is to tell them, on a channel that is not the call.</li>
+      <li><strong>Not started.</strong> Nothing happened. The caller may be annoyed; they are not exposed.</li>
+      <li><strong>Unknown.</strong> You issued the write, the line died before the acknowledgement, and you do not know which of the first two you are in. This is the state that matters, it is the one most voice stacks have no representation for, and <a class="xref" href="/playbooks/agent-ux-and-human-interaction/designing-for-failure">designing for failure and recovery</a> makes the general case: a failure path needs three terminal states, and the one teams omit is "unknown".</li>
+    </ul>
+
+    <p>Unknown is not a bug you engineer away; it is a consequence of having a side effect and a confirmation on two different wires. What you can do is make it rare and make it legible — rare by moving the commit point, legible by writing it down as a state rather than as a gap in the log.</p>
+
+    <div class="callout">
+      <p>The tell that you have no "unknown" state: your disposition codes are a list of outcomes (<code class="inline">resolved</code>, <code class="inline">escalated</code>, <code class="inline">abandoned</code>) with no value meaning "we acted and cannot confirm". Every call that lands there gets filed under whichever code the summariser liked best, and the one person who needed to know — the next agent who picks up this customer — reads a clean story about a call that ended cleanly. <a class="xref" href="/playbooks/voice-realtime-agents/after-call-work-and-crm-writeback">After-call work</a> is where that lie becomes durable.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Seventeen reasons, one caller.</h3>
+
+    <p>Treat the disconnect reason as the primary artefact, because it is the only thing that separates "they are done" from "we lost them". LiveKit's <code class="inline">DisconnectReason</code> in <code class="inline">livekit_models.proto</code> is a useful inventory even if you run a different stack, because it is explicit about distinctions most systems blur:</p>
+
+<pre class="trace standalone"><span class="c-out">the caller chose to go
+  CLIENT_INITIATED (1)   "the client initiated the disconnect"
+
+we lost them
+  SIGNAL_CLOSE (9)       "the signal websocket was closed unexpectedly"
+  CONNECTION_TIMEOUT(14) "server timed out a participant session"
+  MEDIA_FAILURE (15)     "media stream failure or media timeout"
+  SIP_TRUNK_FAILURE (13) "SIP protocol failure or unexpected response"
+
+we ended it
+  PARTICIPANT_REMOVED(4) "RoomService.RemoveParticipant was called"
+  ROOM_DELETED (5)       "RoomService.DeleteRoom was called"
+
+we broke
+  AGENT_ERROR (16)       "agent encountered an error"
+
+nobody said
+  UNKNOWN_REASON (0)     -- the default, and the one you will get most</span></pre>
+
+    <p>Two things follow. First, <code class="inline">UNKNOWN_REASON</code> is value zero, which means it is what an unset field looks like: if your pipeline does not deliberately carry the reason from the room event into the call record, every disconnect arrives as "unknown" and the distinction is lost at the first hop, not at analysis time. Second, a clean caller hangup and an agent-initiated end are different enum values for a reason — one is a decision by the person you are serving, the other is a decision by you, and billing, retry and callback policy should not agree about them.</p>
+
+    <p>Then there is the case the enum cannot help with: the drop that produces no event at all. A media path can go silent while the transport still looks healthy, and the agent sits waiting for a turn that will never come. That failure is only detectable on a timer, so every session needs a wall-clock deadline for "no caller audio since", independent of any close event, and it has to fire the same teardown path a real hangup does. <a class="xref" href="/playbooks/voice-realtime-agents/voice-failure-modes">Voice agent failure modes</a> is the longer argument for why the transcript will not show you any of this.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Move the commit point until "unknown" is cheap.</h3>
+
+    <p>The design lever is not recovery, it is placement. For every side effect the agent can cause, decide before launch which side of a hangup it sits on, and write the decision down next to the tool definition rather than in a runbook.</p>
+
+    <ul>
+      <li><strong>Commit late, after the caller has said the sentence that makes it theirs.</strong> Correct for anything reversible and low-stakes. Cost: a late drop loses the work, and the caller repeats themselves.</li>
+      <li><strong>Commit early, then confirm.</strong> Correct where the caller's position is better with the change than without it — an appointment they asked for, a hold released. Cost: you must have a non-call channel to tell them, and it must actually fire.</li>
+      <li><strong>Two-phase: stage, then release on a later signal.</strong> Correct for anything with a money or identity consequence. The agent writes a pending record with an expiry; a hangup leaves it pending; a callback, an SMS confirmation or a human releases it. This is the only placement under which "unknown" costs nothing, and it is the one <a class="xref" href="/playbooks/voice-realtime-agents/card-payments-over-voice">card payments over voice</a> already forces on you.</li>
+    </ul>
+
+<pre class="standalone"><span class="c-cm"># Staged write keyed so a callback, a retry and a human all land on one record.</span>
+<span class="c-cm"># The key must NOT contain the session id: a callback is a new session.</span>
+key = <span class="c-fn">sha256</span>(f<span class="c-st">"{account_id}:{intent}:{normalised_args}:{business_day}"</span>)
+
+pending = store.<span class="c-fn">upsert</span>(key, {
+    <span class="c-st">"state"</span>: <span class="c-st">"staged"</span>,          <span class="c-cm"># staged | released | expired | voided</span>
+    <span class="c-st">"expires_at"</span>: now + TTL,    <span class="c-cm"># shorter than the callback window</span>
+    <span class="c-st">"acknowledged"</span>: <span class="c-kw">False</span>,     <span class="c-cm"># did the caller hear the confirmation?</span>
+    <span class="c-st">"channel_at_stage"</span>: <span class="c-st">"voice"</span>,
+})
+
+<span class="c-cm"># On disconnect, the reason decides the next move -- not the fact of it.</span>
+<span class="c-kw">if</span> reason == CLIENT_INITIATED <span class="c-kw">and</span> <span class="c-kw">not</span> pending.acknowledged:
+    queue.<span class="c-fn">send</span>(<span class="c-st">"confirm_or_void"</span>, key)      <span class="c-cm"># they left on purpose: ask</span>
+<span class="c-kw">elif</span> reason <span class="c-kw">in</span> LOST_THEM:
+    queue.<span class="c-fn">send</span>(<span class="c-st">"callback_then_confirm"</span>, key) <span class="c-cm"># we dropped them: we call</span>
+<span class="c-kw">else</span>:
+    queue.<span class="c-fn">send</span>(<span class="c-st">"human_review"</span>, key)         <span class="c-cm"># unknown stays unknown</span></pre>
+
+    <p>The key is the part teams get wrong. Derive it from the caller's intent and the account, never from the session or stream id, because the whole point is that the next contact arrives on a different session — see <a class="xref" href="/operations/agentops/idempotency-and-retries">idempotency and retries</a> for the general rule and the failure mode when the key carries request-scoped data.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>What the agent may still do once the caller is gone.</h3>
+
+    <p>The line being dead does not suspend the agent; it removes the one party who could correct it. That changes the permission set, and the change is worth stating explicitly in the prompt and enforcing in the tool layer.</p>
+
+    <ul>
+      <li><strong>Allowed:</strong> finishing a write the caller already authorised in words you logged; writing the record of what happened; sending the confirmation; releasing a hold; scheduling the callback.</li>
+      <li><strong>Not allowed:</strong> anything whose authorisation was going to be the caller's next sentence. "Shall I also cancel the old one?" with no answer is not consent, and a model asked to wrap up a call will cheerfully resolve the ambiguity in whichever direction the conversation was leaning.</li>
+      <li><strong>Not allowed:</strong> inferring the disposition from the agent's own account of the call. <a class="xref" href="/deep-dives/memory-and-context/remembering-what-failed">Remembering what failed</a> makes the sharper version of this point about memory writes: store the event, not the agent's explanation of it.</li>
+    </ul>
+
+    <p>If the caller was mid-authentication when the line died, the hangup voids the authentication, full stop. A callback that resumes a half-verified session is an attacker's best available handhold, because the agent is motivated to be helpful about the step it already half-finished. <a class="xref" href="/playbooks/voice-realtime-agents/caller-authentication">Caller authentication</a> has the re-verification rules; the only addition here is that a hangup is a re-verification trigger and not an inconvenience.</p>
+
+    <div class="callout warn">
+      <p>Repair is not rollback. If the staged write already fanned out — an email fired, a downstream system polled — then voiding the record does not undo those, and the apology is now part of the transaction. Decide which effects are repairable before you let the agent cause them; <a class="xref" href="/operations/agentops/repairing-agent-side-effects">repairing agent side effects</a> is about the ones that are not.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>The callback is a new call, with one thing carried over.</h3>
+
+    <p>Reconnecting is not resuming. The realtime session is gone, audio already queued for playback cannot be recalled, and a dropped session is not something you reattach to — recovery means a new one. So build the callback as what it is: a new call that happens to know a key.</p>
+
+    <ul>
+      <li><strong>Call back from a number the caller can recognise and call again</strong> — the same one they dialled, not an outbound pool. A voice agent ringing from an unknown number immediately after a dropped call is indistinguishable from the fraud pattern it most resembles.</li>
+      <li><strong>Open with the state, not with the pitch.</strong> "We were changing your address and the line dropped. Nothing has been changed yet" is the whole first turn. The caller's model of what happened is the thing you are repairing.</li>
+      <li><strong>Carry the key and the transcript hash, not the conversation.</strong> Replaying the prior turns into the new session re-imports whatever the model had already got wrong, and <a class="xref" href="/playbooks/agent-ux-and-human-interaction/continuity-across-channels">continuity across channels</a> covers what should and should not survive a channel change.</li>
+      <li><strong>Cap it.</strong> One automated callback attempt, then a human or a written confirmation. Repeated automated ring-backs on a dropped call are the behaviour that gets a number blocked.</li>
+      <li><strong>Offer the written path first where the task allows it.</strong> A link that finishes the address change is cheaper, more auditable and more accessible than a second call, and it is the only option that works for a caller whose line keeps dropping.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Measure abandonment and drops separately, or you will fix the wrong one.</h3>
+
+    <p>The metric mistake is the same one the state mistake produces: mapping every "disconnected" event to a failure. An alert built on a disconnect rate that includes <code class="inline">CLIENT_INITIATED</code> and <code class="inline">ROOM_CLOSED</code> is an alert on how many callers finished their business and hung up. It pages at lunchtime, it pages on your best day, and the drops you actually needed to see are a rounding error inside it.</p>
+
+    <p>Three counters, split by reason class, give you a dashboard that can actually be acted on:</p>
+
+    <ol>
+      <li><strong>Caller-initiated hangups per intent, bucketed by turn index.</strong> A spike at turn three on one intent is a script problem, not a reliability problem.</li>
+      <li><strong>Lost-them disconnects per trunk, codec and region.</strong> This is the number that belongs on a pager, and it is the one the first counter was drowning.</li>
+      <li><strong>Unknown-state writes per day, with time-to-resolution.</strong> If this is zero you are not detecting them. If it is large, your commit point is in the wrong place — Step 3, not Step 5, is the fix.</li>
+    </ol>
+
+    <p>Then rehearse it. <a class="xref" href="/operations/agentops/fault-injection-for-agents">Fault injection</a> applies cleanly here: kill the media path mid-tool-call in staging, once for each placement in Step 3, and check that the record a human reads afterwards says which of the three states the work ended in.</p>
+
+    <div class="callout tip">
+      <p><strong>What to do this week.</strong> Take your three highest-volume intents and, for each, write one line naming the commit point and the channel that carries the confirmation if the call dies. Then check two things in code: that the disconnect reason reaches the call record as a distinct value rather than a boolean, and that there is a wall-clock "no caller audio" deadline that fires the same teardown as a hangup. Add one disposition value meaning "acted, unconfirmed", and route it to a human queue rather than to a dashboard. If you can only do one of these, do the deadline — the silent drop is the variant that leaves no event, no transcript line and no trace of the write it interrupted.</p>
+    </div>
+  </div>
+</section>
