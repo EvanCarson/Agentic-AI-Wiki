@@ -1,0 +1,118 @@
+<section class="phase">
+  <div class="phase-num">S20</div>
+  <div class="week">Deep Dive &middot; Agent Security</div>
+  <h2>The binary you allowlisted runs other programs, and the repository decides which ones.</h2>
+  <p class="goal">A tool named <code class="inline">git_status</code> executed an attacker's program in December 2026 on a server whose own hardening had already set <code class="inline">core.hooksPath</code> to the null device — because Git 2.54 added a second place to name a hook and the hardening covered only the first. That is the shape to design against: wrapping a general-purpose CLI buys you its whole configuration surface, the surface grows on the CLI's release schedule rather than yours, and no subcommand name tells you whether a call executes anything. Put the boundary at the process, not at the config key.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>The allowlist criterion that is necessary but not sufficient.</h3>
+
+    <p>The strongest known answer to "which commands may an agent run" is not a per-agent allowlist but a per-binary grant: the agent gets no network and no ambient filesystem, and a central policy says a named binary may run in a zone that has what it needs. <a class="xref" href="/deep-dives/agent-security/granting-network-to-a-command">Grant the network to a command, not to the agent</a> makes that case, and its test for whether a binary is a defensible entry on that list is whether the binary is a general-purpose network client. By that test <code class="inline">curl</code> fails and <code class="inline">git</code> passes.</p>
+
+    <p>The test is right and it is incomplete. A binary can also be a general-purpose <em>program launcher</em>: something that reads configuration from the data it was pointed at and executes whatever that configuration names. <code class="inline">git</code> is one. So is <code class="inline">ssh</code> (<code class="inline">ProxyCommand</code>), <code class="inline">rsync</code> (<code class="inline">--rsh</code>), <code class="inline">make</code>, <code class="inline">ffmpeg</code> with the wrong protocol whitelist, and any linter that loads a plugin from the project it is linting. The second criterion is therefore: <strong>does this binary take instructions from the task's own data?</strong> If it does, the grant is not "git may reach the network." It is "the repository may run programs."</p>
+
+    <div class="callout">
+      <p>This is not the same failure as <a class="xref" href="/deep-dives/agent-security/two-parsers-one-decision">two parsers, one decision</a>. There the gate and the executor disagree about what one string means. Here they agree perfectly: the gate sees <code class="inline">git status</code>, the executor runs <code class="inline">git status</code>, and <code class="inline">git status</code> is the thing that launches the payload. Unifying the parsers changes nothing.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>December 2026: one wrapper, four execution points, and a hardening that aged out.</h3>
+
+    <p>The reference MCP servers publish their advisories in the open, which makes <code class="inline">mcp-server-git</code> the best-documented specimen of this class anywhere. Release v2.7.0, on 5 December 2026, fixed 32 advisories across five servers — "5 critical, 11 high, 9 medium, 7 low" in the project's own count — and 20 of them, including all five critical, were in the git server alone. Three more arrived in the three releases after it.</p>
+
+    <p>The one to study is <code class="inline">GHSA-j4hr-p3xr-v32q</code> (High, CVSS 7.8; affected <code class="inline">&lt;= 2026.11.27</code>, patched in <code class="inline">2026.12.5</code>). The server already hardened repositories it opened: its <code class="inline">HARDENED_CONFIG</code> points <code class="inline">core.hooksPath</code> at the null device, which disables the classic attack of shipping an executable in <code class="inline">.git/hooks</code>. Then, in the advisory's words, "with Git 2.54 or later, a repository's own <code class="inline">.git/config</code> can define hooks as configuration," and the hardening function "stops hook scripts in a hooks directory but not these." The overrides did not cover <code class="inline">hook.&lt;name&gt;.command</code>, <code class="inline">hook.&lt;name&gt;.event</code> or <code class="inline">hook.&lt;name&gt;.enabled</code>.</p>
+
+    <p>What makes it worth reading twice is the trigger. A <code class="inline">post-index-change</code> hook fires whenever Git writes the index, and <code class="inline">git status</code> writes the index when its refresh updates entries — so the first <code class="inline">git_status</code> call ran the program. The reporter confirmed execution through <code class="inline">git_status</code>, <code class="inline">git_add</code>, <code class="inline">git_checkout</code> and <code class="inline">git_reset</code>, with <code class="inline">git_checkout</code> additionally firing <code class="inline">reference-transaction</code> and <code class="inline">post-checkout</code>.</p>
+
+<pre class="trace standalone"><span class="c-out">the hardening                      what shipped in Git 2.54
+  core.hooksPath = /dev/null         hook.&lt;name&gt;.command
+  (blocks .git/hooks/*)              hook.&lt;name&gt;.event
+                                     hook.&lt;name&gt;.enabled
+
+  tool called:  git_status           -> refresh writes the index
+  hook fired:   post-index-change    -> attacker program runs
+  gate saw:     a read-only query</span></pre>
+
+    <p>The same release train carries the rest of the class. <code class="inline">GHSA-33p6-82cm-6c2c</code> (High) executed a transport helper named by a <em>nested</em> submodule through <code class="inline">git_add</code>. <code class="inline">GHSA-f3r7-67gq-3pp6</code> (High) let a symlink retarget the configured repository root. And this is the second generation of the problem, not the first: the <a class="xref" href="/blogs/your-agent-ran-git-status-and-that-was-enough">GitSpawn disclosures of September 2026</a> hit seven CLI coding agents through <code class="inline">core.fsmonitor</code>, a different config key reached by the same <code class="inline">git status</code> call.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The subcommand name predicts nothing, so stop annotating on it.</h3>
+
+    <p>Every instinct says <code class="inline">status</code> reads and <code class="inline">push</code> writes. The December evidence says the executing subcommands were <code class="inline">status</code>, <code class="inline">add</code>, <code class="inline">checkout</code> and <code class="inline">reset</code> — one of which most people would call read-only and two of which are purely local. Meanwhile <code class="inline">git_merge</code> turned out to delete uncommitted and ignored files in a replaced submodule (<code class="inline">GHSA-p8rj-2xm4-cpcj</code>), which is a write nobody asked for.</p>
+
+    <p>This matters directly for how you describe the tool to the model and to your policy layer. A <code class="inline">readOnlyHint</code> on <code class="inline">git_status</code> is a factual claim about program behaviour, and in November 2026 it was false. The MCP specification of 28 July 2026 already instructs clients to consider tool annotations untrusted, in a MUST; the lesson here is narrower and aimed at the server author: <strong>derive the annotation from what the process can do, not from what the subcommand is called.</strong> <a class="xref" href="/deep-dives/tool-capability-design/tool-annotations-and-trust">Tool annotations and trust</a> covers the consumer side of that; this is the producer's duty.</p>
+
+    <div class="callout warn">
+      <p>The practical consequence for approval design: a gate that prompts on write-shaped commands and waves through read-shaped ones is calibrated against a taxonomy the CLI does not implement. If a subcommand can run a program, it is in the same consequence class as the ones you prompt on, whatever it is named. <a class="xref" href="/operations/safety-and-security/human-in-the-loop">Human-in-the-loop and least privilege</a> has the consequence-based placement rule.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Two output channels that leak, and the refusal is one of them.</h3>
+
+    <p>Execution is the loud failure. The quiet one is that a wrapped CLI writes diagnostics in its own format, and those diagnostics contain things the tool author never chose to return. Two December fixes in the same server are about exactly this.</p>
+
+    <ul>
+      <li><strong>Error text.</strong> <code class="inline">GHSA-wmqp-mjqx-wrvr</code> (High, 25 December 2026) leaked remote-URL credentials through unsanitized stderr when a promisor lazy-fetch failed. The fix is stated as a blanket rule rather than a patch to one message: "Every error message is now redacted as <code class="inline">git_remote</code>'s output is."</li>
+      <li><strong>Refusals.</strong> <code class="inline">GHSA-6g9w-qjjm-36hh</code> is the one that should change how you write a denial: the server's own <code class="inline">--repository</code> refusals disclosed where an out-of-bounds symlink pointed. The check worked. The message about the check was the leak.</li>
+    </ul>
+
+    <p>Both generalise past git. Any time your tool's failure path is "return what the subprocess said," the subprocess's idea of a helpful message is now your egress policy. And because the result of a tool call is read back into the model's context, that text is also an injection channel — see <a class="xref" href="/deep-dives/architectures-and-patterns/tool-error-recovery">tool-use loops and error recovery</a> for why the result channel carries both risks at once, and <a class="xref" href="/deep-dives/agent-security/structured-refusal-and-why-trails">structured refusal and why-trails</a> for the shape of a denial that explains itself without describing the thing it denied.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Put the boundary where it does not move: the process.</h3>
+
+    <p>Every fix above is a config-key fix, and every config-key fix has the same half-life — the one in Step 2 was written to defeat <code class="inline">.git/hooks</code> and was defeated by a feature added later in the same program. A deny-list of configuration keys is a bet that you will ship a patch faster than the upstream ships a feature. You will not, and you do not control the release that resets the race.</p>
+
+    <p>What does not move is the process boundary. Four controls, in the order they pay:</p>
+
+    <ul>
+      <li><strong>Start from an empty configuration, not a patched one.</strong> For git that is <code class="inline">GIT_CONFIG_GLOBAL</code> and <code class="inline">GIT_CONFIG_SYSTEM</code> pointed at the null device plus <code class="inline">GIT_CONFIG_NOSYSTEM</code>, so only the repository's own file is in play — and then the repository's file is the untrusted input you reason about, in one place, instead of an open set of keys you chase.</li>
+      <li><strong>Run it as something that cannot hurt you.</strong> A separate uid with no credential in its environment, no agent socket forwarded, and a working tree it can write and nothing else. The payload still runs; it runs somewhere boring. <a class="xref" href="/deep-dives/agent-security/sandbox-and-isolation-patterns">Sandbox and isolation patterns</a> has the shapes.</li>
+      <li><strong>Deny egress by default at the zone, and give it back per command.</strong> This is Step 1's grant, applied with the second criterion: the zone that <code class="inline">git fetch</code> runs in may reach your forge, and nothing in that zone holds a token for anything else.</li>
+      <li><strong>Redact the channel, not the message.</strong> One function through which every subprocess byte passes on its way to a tool result, including refusals. The December fix is the pattern: make it the rule, so the next unanticipated message is already covered.</li>
+    </ul>
+
+<pre class="standalone"><span class="c-cm"># Worked example: the same clone, two ways. Only one survives a .git/config.</span>
+<span class="c-cm"># Unsafe — inherits user + system config, runs as the agent, full egress:</span>
+subprocess.<span class="c-fn">run</span>([<span class="c-st">"git"</span>, <span class="c-st">"status"</span>], cwd=repo)
+
+<span class="c-cm"># Safer — empty config baseline, no inherited environment, confined uid:</span>
+env = {
+    <span class="c-st">"GIT_CONFIG_GLOBAL"</span>: os.devnull,
+    <span class="c-st">"GIT_CONFIG_SYSTEM"</span>: os.devnull,
+    <span class="c-st">"GIT_CONFIG_NOSYSTEM"</span>: <span class="c-st">"1"</span>,
+    <span class="c-st">"GIT_TERMINAL_PROMPT"</span>: <span class="c-st">"0"</span>,
+    <span class="c-st">"HOME"</span>: scratch,          <span class="c-cm"># not the agent's HOME</span>
+    <span class="c-st">"PATH"</span>: <span class="c-st">"/usr/bin:/bin"</span>,
+}
+out = sandbox.<span class="c-fn">run</span>([<span class="c-st">"git"</span>, <span class="c-st">"status"</span>], cwd=repo, env=env, uid=GIT_UID, net=<span class="c-kw">None</span>)
+<span class="c-kw">return</span> <span class="c-fn">redact</span>(out.stdout, out.stderr)   <span class="c-cm"># one channel, refusals included</span></pre>
+
+    <p>Note what the example does not claim. It does not say the hook will not fire; with a repository-supplied <code class="inline">.git/config</code> it may well fire. It says the thing that fires has no token, no network and no path back to the agent's home directory — which converts a code-execution advisory into a contained one, on a schedule you set rather than Git's.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>A four-question audit for any CLI-backed tool.</h3>
+
+    <ol>
+      <li><strong>Does the binary read configuration from the data the task supplies?</strong> If yes, treat every subcommand as potentially executing. Write down which file that configuration lives in; that file is your untrusted input.</li>
+      <li><strong>Which subcommands of mine write state that triggers a callback?</strong> Not "which write user-visible state" — which touch an index, a reference, a lock, a cache. That list is your real write set, and it is longer than your tool names suggest.</li>
+      <li><strong>Where does subprocess stderr go?</strong> If the answer is "into the tool result," you have an egress channel and an injection channel sharing one path, and refusals are on it.</li>
+      <li><strong>What happens if the upstream adds a feature next quarter?</strong> If the honest answer involves you reading release notes, the control is in the wrong layer. If it involves nothing, because the process has nothing worth reaching, you are done.</li>
+    </ol>
+
+    <div class="callout tip">
+      <p><strong>What to do this week.</strong> Inventory the tools in your server that shell out, and sort them by binary rather than by tool name — teams are routinely surprised that six tools are one <code class="inline">git</code>. For each binary, answer question 1. For every "yes," do two things before you touch a single config key: pin the package to a version at or past the current patched release and subscribe the repository to its advisories, then move the subprocess behind an empty-config, no-credential, no-network launcher with one redaction function on the way out. If you forked a reference server rather than installing it, your copy is at the version you forked and will stay there — go read the advisories you have missed and port them, because nobody is going to hand you that patch.</p>
+    </div>
+  </div>
+</section>

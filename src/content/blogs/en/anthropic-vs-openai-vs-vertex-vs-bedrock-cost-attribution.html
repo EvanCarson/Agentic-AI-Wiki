@@ -1,0 +1,123 @@
+<p class="lede">Four provider spend APIs, and not one of them has a row for "one task". Anthropic and OpenAI attribute to a credential you issued, Google to a label you attach per request, capped at about 1,000 distinct values per key for the lifetime of the billing account, AWS to a resource you created and tagged — and every one of the four tops out at a one-day cost bucket. If you want to know what a single agent run cost, that number is not in any of these APIs and never will be: you instrument it at request time with your own identifier, and you use the provider API to check your arithmetic afterwards.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>All four answer "what did we spend". They disagree about what the spend is attached to, and about the moment that attachment stops being changeable.</p>
+
+  <table>
+    <thead>
+      <tr><th>Provider</th><th>Attribution mechanism</th><th>Finest cost bucket</th><th>What you cannot change later</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Anthropic</td><td>Admin API usage and cost reports, grouped by API key, workspace, model, service tier, context window, inference geo or speed</td><td>1 day (cost); 1 minute (usage)</td><td>Which key or workspace the traffic was sent under</td></tr>
+      <tr><td>OpenAI</td><td>Usage and Costs API, grouped by project, API key, user, line item, model family, API source or completion window</td><td>1 day (cost)</td><td>Which project and key the traffic was sent under</td></tr>
+      <tr><td>Vertex AI</td><td>Request labels, surfaced through the detailed billing export to BigQuery</td><td>1 day</td><td>Whether a request carried a label at all</td></tr>
+      <tr><td>Bedrock</td><td>Application inference profiles, tagged with activated cost allocation tags</td><td>1 day</td><td>Whether the caller invoked the profile or the raw model id</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/anthropic-vs-openai-vs-vertex-vs-bedrock-cost-attribution/data-attribution-matrix.svg" alt="Matrix: Anthropic attributes to an API key or workspace fixed at key issue; OpenAI to a project, key or user fixed at project setup; Vertex AI to a request label fixed at each request with a limit of 1,000 values per key; Bedrock to a tagged profile fixed at profile setup. Every finest cost bucket is one day." width="900" height="340" loading="lazy" />
+    <figcaption>Only one of the four lets you choose the attribution dimension at the moment you know what the work is — and it is the one with a hard cardinality ceiling.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Credential-shaped: Anthropic and OpenAI</h2>
+  <p>Anthropic's Usage and Cost API — now labelled legacy, with a beta Usage and Cost Analytics API recommended for new integrations — splits into two endpoints with different shapes. <code>/v1/organizations/usage_report/messages</code> is the detailed one: it buckets at <code>1m</code>, <code>1h</code> or <code>1d</code> — with maximums of 1,440, 168 and 31 buckets respectively — and it groups or filters by API key, workspace, model, service tier, context window, <code>inference_geo</code> for data residency, and <code>speed</code> for fast mode. It also separates uncached input, cached input, cache creation and output tokens, which makes it the only one of the four that can settle a prompt-caching argument.</p>
+
+  <p><code>/v1/organizations/cost_report</code> is the one finance cares about, and it is much blunter: "only daily granularity (<code>1d</code>) is available", with grouping by workspace or description. Freshness differs to match. Usage data "typically appears within about 30 minutes after an API request completes, though delays can be longer", and a bucket is returned only after it ends; cost data is daily, so the most recent day can be incomplete.</p>
+
+  <p>OpenAI's Costs endpoint is the same shape without the fine-grained half. Its reference says <code>bucket_width</code> defaults to <code>1d</code> and that only <code>1d</code> is currently supported, and lists grouping by <code>project_id</code>, <code>user_id</code>, <code>line_item</code>, <code>api_key_id</code>, <code>model_family</code>, <code>api_source</code> and <code>completion_window</code>. The addition worth noticing is <code>user_id</code>: a per-seat dimension neither Google nor AWS offers at the inference layer, and the one that makes an internal-tools chargeback tractable without a label scheme.</p>
+
+  <p>What both share is the deeper constraint. Grouping by a key or a project only separates traffic that was <em>sent</em> under different keys or projects, so the attribution design happens when you provision credentials, months before anybody asks the question. A team that ships one production key and one staging key cannot later ask which customer, feature or agent spent the money — not because the API lacks a filter, but because the distinction was never encoded in the request. Anthropic's beta Usage and Cost Analytics API moves this forward for one product with <code>products[]=claude_code&amp;group_by[]=actor</code>, which gives per-user Claude Code cost without a key per user; that is the exception that shows the rule.</p>
+</section>
+
+<section>
+  <h2>Label-shaped: Vertex AI</h2>
+  <p>Google puts the dimension in the request. For Gemini models you attach a <code>labels</code> field to the body of <code>generateContent</code> or <code>streamGenerateContent</code>, and those labels appear in the detailed usage cost export to BigQuery, where they are the only place model-level SKUs, request counts and your own dimensions exist in one table. That is the most expressive option of the four and the only one where an attribution decision can depend on the task.</p>
+
+  <p>Three constraints decide whether it works. First, cardinality: each label key is limited to roughly 1,000 unique values over the <em>lifetime of the billing account</em>, after which the key can be dropped. A <code>task_id</code> label burns through that in an afternoon, so labels are for buckets you will still recognise in a year — tenant tier, feature, environment — and never for per-request identifiers. Second, there is no backfill: the export's history starts when you enable it, and traffic sent without a label cannot be attributed afterwards by any means. Third, labels bind to pay-as-you-go usage; provisioned throughput ignores them, which is the mode you are most likely to be in at the scale where this matters.</p>
+
+  <p>One detail to test before relying on it: how third-party models on Vertex take labels. Implementation write-ups describe partner models such as Claude and Mistral taking them through an <code>X-Vertex-AI-Labels</code> header carrying base64-encoded JSON rather than a body field, while other sources report that labels on those calls error outright. Sources disagree, so treat it as a thing to verify against your own project rather than a documented guarantee.</p>
+</section>
+
+<section>
+  <h2>Resource-shaped: Bedrock</h2>
+  <figure>
+    <img src="/blogs/anthropic-vs-openai-vs-vertex-vs-bedrock-cost-attribution/arch-the-join-key.svg" alt="Diagram: your request log on the left at one-call granularity, the provider bill on the right at one-day granularity, a join key between them, and three categories of spend that join to nothing — Anthropic Priority Tier, unlabelled Vertex traffic, and Bedrock calls against a raw model id." width="900" height="350" loading="lazy" />
+    <figcaption>The join key is the only field that exists on both sides, and every provider has a category that never reaches it.</figcaption>
+  </figure>
+
+  <p>AWS attributes to a resource. You create an application inference profile per tenant, team or application, tag it, activate those tags as cost allocation tags, and the spend shows up split by tag in Cost Explorer and the Cost and Usage Report. Enabling model invocation logging to CloudWatch gives you request-level metrics against the same profile, so the usage and cost views can be reconciled.</p>
+
+  <p>The failure mode is specific to this shape and worth stating plainly: <strong>the tag only reaches the bill if the caller invoked the profile.</strong> A client that passes the raw model id gets served normally and attributes to nothing, so the control that makes Bedrock attribution trustworthy is not the tagging step, it is whatever stops direct model invocation — in practice a service control policy. Two timing details compound it: a tag has to be activated before it appears in reporting at all, and activation can take up to 24 hours to show up.</p>
+
+  <p>The practical cost of resource-shaped attribution is that your tenant model becomes an infrastructure artefact. Ten tenants is ten profiles; a thousand tenants is a provisioning problem you will solve by collapsing tenants into tiers, which is the same resolution loss the other three impose by other means. <a href="/operations/economics-roi/per-customer-economics">Per-customer economics</a> is where that collapse gets decided honestly rather than by accident.</p>
+</section>
+
+<section>
+  <h2>What none of them gives you</h2>
+  <p>Put the four side by side and the shared gaps are more useful than the differences.</p>
+
+  <h3>Nothing is denominated in tasks</h3>
+  <p>Every unit on offer is an artefact of your account structure. An agent run that makes nineteen model calls across two models and a sub-agent is, to all four APIs, nineteen rows that share a key. If you want cost per resolved ticket, you emit a task identifier into your own telemetry at request time and sum your own token counts — which is why <a href="/deep-dives/multi-agent-systems/the-fan-out-tax">the fan-out tax</a> and <a href="/concepts/agent-cost-control">agent cost control</a> are about instrumentation you own rather than reports you pull.</p>
+
+  <h3>Nothing reconciles below a day</h3>
+  <p>Anthropic gives minute-level <em>usage</em> and daily <em>cost</em>; the other three give daily cost. A spend anomaly at 14:00 is therefore detectable from your own token counts and from Anthropic's usage endpoint, and invisible in anybody's cost data until tomorrow. Build the alarm on tokens, not on dollars — <a href="/operations/safety-and-security/denial-of-wallet-and-cost-attacks">denial-of-wallet</a> assumes exactly this lag.</p>
+
+  <h3>Each has a category that falls outside its own report</h3>
+  <p>Anthropic documents several: Priority Tier costs are not included in the cost endpoint, code execution is not included in the usage endpoint, Console playground traffic has a <code>null</code> <code>api_key_id</code>, the default workspace has a <code>null</code> <code>workspace_id</code>, and some Managed Agents sessions report under an Anthropic-managed service account (<code>svac_...</code>) that is not in the list of service accounts you created. Those are not criticisms — they are published, which is more than most of the field manages — but each one is a line item that will not join to your ledger, and discovering them during a quarterly reconciliation is expensive.</p>
+
+  <h3>Access is an admin decision, not an engineering one</h3>
+  <p>Anthropic's endpoints need an Admin API key or an equivalent credential with <code>org:admin</code>; workspace-scoped keys do not work, and the Admin API is not available on the claude.ai Team plan. OpenAI's equivalent needs an organization-level admin key. In both cases the person who can wire up cost telemetry is not usually the person who wants it, and the lead time on that conversation is the real reason teams ship without attribution.</p>
+</section>
+
+<section>
+  <h2>Pick on this</h2>
+  <table>
+    <thead>
+      <tr><th>If you need…</th><th>The mechanism that fits</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Chargeback to a handful of internal teams</td><td>One credential or project per team. Cheapest thing that works; do it before launch, because it cannot be applied retroactively.</td></tr>
+      <tr><td>Per-customer margin on a multi-tenant product</td><td>Your own per-request ledger keyed on tenant, reconciled monthly against the provider's daily totals. No provider API gets you there alone.</td></tr>
+      <tr><td>Cost per feature or per agent</td><td>Vertex labels if you are on Google and the feature list is short; otherwise your own telemetry with a provider-side total as the check.</td></tr>
+      <tr><td>Per-seat reporting for an internal assistant</td><td>OpenAI's <code>user_id</code> grouping, or Anthropic's Analytics API with <code>group_by[]=actor</code> for Claude Code.</td></tr>
+      <tr><td>A same-hour spend alarm</td><td>Your own token counters. Anthropic's 1-minute usage buckets are the only provider-side option, and they still lag about 30 minutes.</td></tr>
+      <tr><td>An auditable number for finance</td><td>The provider's cost endpoint or billing export, always. Your counters are for attribution; theirs are for the invoice.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Can I just sum the token counts from API responses instead?</h3>
+  <p>For attribution, yes, and you should. For money, no: response-reported tokens miss server-side tool usage, batch and priority pricing differences, and rounding, which is why Anthropic lists "cost reconciliation" as a distinct use case from usage tracking. Use your counters to divide the bill, not to predict it.</p>
+  <h3>Why not one API key per customer?</h3>
+  <p>It works and it is the cheapest attribution you can buy, up to the point where key lifecycle becomes the problem: rotation, revocation, rate limits that are per key, and a key count that grows with your customer list. It is a fine answer at ten customers and a liability at ten thousand.</p>
+  <h3>Does a gateway solve this?</h3>
+  <p>A gateway is where a per-request attribution key is easiest to attach, because it sees every call and already writes a log. What it cannot do is make the provider's bill agree with it — you still reconcile against a daily total you do not control. See <a href="/concepts/ai-gateways">AI gateways</a>.</p>
+  <h3>Which provider is best for cost attribution?</h3>
+  <p>For expressiveness, Vertex, because the dimension travels with the request — subject to the 1,000-values-per-key ceiling and no backfill. For reporting out of the box, Anthropic, because the usage endpoint is the most dimensioned and the only one with sub-daily granularity. For enterprise finance integration, Bedrock, because tags land in tooling your organisation already runs.</p>
+  <h3>How far back can I query?</h3>
+  <p>Anthropic's limits are expressed in buckets rather than dates: 1,440 minute buckets, 168 hourly, 31 daily per request, paginated. Google's billing export only has history from the day you enabled it. Plan for the retention question before you need the trend.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/operations/economics-roi/cost-attribution">Cost attribution</a> — the full treatment of dividing a shared bill.</li>
+    <li><a href="/operations/economics-roi/per-customer-economics">Per-customer economics</a> — what to do once you can attribute.</li>
+    <li><a href="/concepts/agent-cost-control">Agent cost control</a> — the levers, before the reporting.</li>
+    <li><a href="/operations/economics-roi/forecasting-agent-spend">Forecasting agent spend</a> — why daily buckets are enough for some questions and not others.</li>
+    <li><a href="/operations/evaluation-and-observability/measuring-through-a-router">Measuring through a router</a> — attribution when the model is chosen for you.</li>
+  </ul>
+  <h3>Sources:</h3>
+  <ul>
+    <li><a href="https://platform.claude.com/docs/en/manage-claude/usage-cost-api">Anthropic — Usage and Cost API</a></li>
+    <li><a href="https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs/">OpenAI — organization costs reference</a></li>
+    <li><a href="https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-bedrock-cost-allocation-tags-inference-profiles">AWS — cost allocation tags on Bedrock inference profiles</a></li>
+  </ul>
+</section>

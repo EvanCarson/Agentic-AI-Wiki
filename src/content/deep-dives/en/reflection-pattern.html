@@ -1,80 +1,104 @@
 <section class="phase">
   <div class="phase-num">D4</div>
   <div class="week">Deep Dive · Architectures &amp; Patterns</div>
-  <h2>Reflection — verify, critique, revise.</h2>
-  <p class="goal">Reflection adds a self-correction step: the agent generates, critiques its own output, and revises. It can meaningfully raise quality — but only on tasks with a usable correctness signal. This essay covers self-refine vs. Reflexion, where the signal comes from, and the well-documented failure where self-critique makes things worse.</p>
+  <h2>Reflection pays for the information the critique brings, not for the act of critiquing.</h2>
+  <p class="goal">The second model call that reads your draft back and grades it is now competing with one the model already made for free: on the Claude Messages API thinking is on by default, Claude decides how much of it a request needs, and you pay for all of it as output tokens whether or not you ever see it. So a critique round that introduces no new observation buys a duplicate of something already in the bill — while the same round carrying a test failure, a schema error or a tool's rejection buys something the draft could not have known. Price reflection by the information it adds, and the question "should I add a critique step" becomes "what can the critic see that the generator could not".</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
-    <h3>Two flavors: self-refine and Reflexion.</h3>
+    <h3>Two flavours, and the only difference that matters.</h3>
 
-    <p><strong>Self-Refine</strong> (Madaan et al., 2023) is a single-episode loop: produce a draft, prompt the same model for actionable feedback on that draft, then produce a revision conditioned on the feedback. Repeat for a fixed budget or until feedback says "good enough." No external environment, no memory across tasks — purely intra-task polish.</p>
+    <p><strong>Self-Refine</strong> (Madaan et al., 2023) is a single-episode loop: produce a draft, ask the same model for actionable feedback on it, then produce a revision conditioned on that feedback. Repeat for a fixed budget or until the feedback says "good enough". No external environment, no memory across tasks — intra-task polish.</p>
 
-    <p><strong>Reflexion</strong> (Shinn et al., 2023) is broader: after a trajectory <em>fails an external check</em> (a unit test, a task reward, an environment signal), the model writes a natural-language post-mortem and stores it in episodic memory. The reflection is prepended to the context on the next attempt, so the agent learns from its own failure across episodes. Reflexion is verbal reinforcement learning: the policy is fixed, but the context carries a learned lesson.</p>
+    <p><strong>Reflexion</strong> (Shinn et al., 2023) is broader: after a trajectory <em>fails an external check</em> — a unit test, a task reward, an environment signal — the model writes a natural-language post-mortem and stores it in episodic memory. The reflection is prepended on the next attempt, so the agent carries a lesson across episodes. The policy never changes; the context does.</p>
+
+    <p>The crucial difference is not the loop shape, it is the source of truth. Self-Refine's critic is the model judging itself from the same context that produced the draft. Reflexion's trigger is a fact from outside that context. Everything else in this essay follows from that line, including the part where one of these two stopped being worth implementing.</p>
 
     <div class="callout">
-      <p>The crucial difference is the source of truth. Self-Refine's critic is the model judging itself. Reflexion's trigger is an <em>external</em> signal (a failed test). This distinction predicts when each works — and it is the single most important thing to internalize about reflection.</p>
+      <p>Stated as an inequality: reflection's expected gain is bounded by the information its feedback adds to the context, minus what the model would have derived from that context anyway. A critic that re-reads the draft and the task has both terms roughly equal, so the expected gain is near zero before you subtract the cost. A critic that reads a stack trace has a term the generator did not have.</p>
     </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>The loop.</h3>
+    <h3>What changed: the intra-turn critique moved inside the model and onto your bill.</h3>
 
-<pre class="standalone"><span class="c-cm"># Reflection with an external verifier (the version that reliably helps)</span>
-draft = generator.<span class="c-fn">produce</span>(task)
-<span class="c-kw">for</span> attempt <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_REVISIONS):
-    verdict = <span class="c-fn">verify</span>(draft)              <span class="c-cm"># tests / schema / tool — NOT the model</span>
-    <span class="c-kw">if</span> verdict.ok:
-        <span class="c-kw">return</span> draft
-    critique = critic.<span class="c-fn">analyze</span>(task, draft, verdict.failures)
-    draft = generator.<span class="c-fn">revise</span>(task, draft, critique)
-<span class="c-kw">return</span> draft  <span class="c-cm"># budget exhausted: return best, flag low-confidence</span></pre>
+    <p>When the Self-Refine result was published, the only way to get a model to reconsider before answering was to call it twice. That is no longer true, and the change is documented rather than inferred. On the Claude Messages API as of December 2026, thinking is <strong>on by default</strong>: "Claude thinks when a request calls for it, and the response leaves out the text of that thinking." With adaptive thinking, the docs describe Claude thinking "little or not at all about a one-fact question, and at length about a tricky bug" — the depth is the model's call, not a parameter you tune per request. The fixed-budget form is going away: extended thinking with <code class="inline">budget_tokens</code> is deprecated, and "Claude 4.7 and later models do not support it and reject requests that use it, returning a 400 error."</p>
 
-    <p>The <code class="inline">verify()</code> function is the entire ballgame. If it is a real external check — a compiler, a test suite, JSON-schema validation, a tool that succeeds or errors — reflection compounds toward correctness. If <code class="inline">verify()</code> is just another model call grading the draft, you are in self-refine territory, and the guarantees weaken sharply.</p>
+    <p>Two consequences for a reflection loop. First, you are already paying for revision: "you pay for all thinking as output tokens, whether or not you see it." A manual critique round is therefore not the difference between zero reflection and some; it is a second, more expensive, less informed round on top of one you cannot switch off cheaply. Second, the model's own reasoning is not free to re-read either — "earlier thinking blocks stay in the conversation and count as input" — so an iterated critique loop grows the prefix it re-sends on every pass, which is the cost term teams forget. <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">Reasoning-token accounting</a> has the arithmetic; <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/adaptive-thinking-and-effort-budgets">adaptive thinking and effort budgets</a> covers the lever that replaced the budget.</p>
+
+    <p>The practical reading: <strong>raising effort is the cheapest reflection you can buy, and you should exhaust it before you build a loop.</strong> A critique round is what you add when raising effort has stopped helping, which is the signature of a task whose difficulty is informational rather than computational — the model does not need to think longer, it needs to be told something.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>When reflection pays off.</h3>
+    <h3>Without an external signal, the measured direction is down.</h3>
+
+    <p>This is the part teams skip and then ship as a regression. The reference result is Huang et al., <em>Large Language Models Cannot Self-Correct Reasoning Yet</em> (ICLR 2024), which defines intrinsic self-correction as revision with no external feedback and finds that it does not improve reasoning accuracy and frequently degrades it. The mechanism is simple enough to predict: asked to critique a correct answer, a model will often find a flaw, because finding a flaw is what it was asked to do.</p>
+
+    <p>Four failure shapes, in rough order of how often they ship:</p>
 
     <ul>
-      <li><strong>Checkable outputs.</strong> Code (does it compile and pass tests?), structured data (does it validate?), tool-call arguments (did the tool accept them?), constrained formats. Here the critic has ground truth and revisions converge.</li>
-      <li><strong>Tasks with clear, articulable quality rubrics.</strong> "Does this summary cover all five required sections?" is checkable enough that even a model critic adds value, because the rubric is concrete rather than a vibe.</li>
-      <li><strong>High-value, latency-tolerant work.</strong> One reflection round roughly doubles latency and token cost. It is worth it for a contract draft or a migration script; it is not worth it for an autocomplete suggestion.</li>
+      <li><strong>Right answers revised into wrong ones.</strong> The critic's prior is "there is something to fix". On a task where the model cannot verify, that prior is the entire signal.</li>
+      <li><strong>Rubber-stamping.</strong> The critic returns "looks good" regardless, so you pay two calls for one answer. Common when generator and critic share a model and a framing.</li>
+      <li><strong>Drift off-axis.</strong> Open-ended feedback ("make it better") produces revisions that change register and structure rather than correctness, which reads as progress in a diff and is not.</li>
+      <li><strong>Entrenchment.</strong> Iterated self-reflection rationalises an early mistake more fluently each round, and the confidence of the final answer rises while its accuracy does not. If you are logging confidence, this one is invisible unless you log accuracy beside it.</li>
     </ul>
-  </div>
 
-  <div class="step">
-    <div class="step-num">STEP 4</div>
-    <h3>When reflection makes things WORSE.</h3>
-
-    <p>This is the part most teams skip and then ship a regression. Self-critique without an external signal has documented pathologies:</p>
-
-    <ul>
-      <li><strong>No reliable self-correction signal.</strong> On open-ended reasoning, studies show models often cannot tell whether their own answer is right. Asked to critique a correct answer, the model frequently "finds" a flaw and revises a right answer into a wrong one. Net quality can drop.</li>
-      <li><strong>Sycophantic or rubber-stamp critique.</strong> The critic says "looks good" regardless, adding latency and cost with zero quality gain. Common when generator and critic share the same model and prompt framing.</li>
-      <li><strong>Critique that drifts off-task.</strong> Open-ended feedback ("make it better") yields revisions that change style, not correctness, sometimes degrading a fine output.</li>
-      <li><strong>Convergence to confident wrong.</strong> Iterated self-reflection can entrench an early mistake, with the model rationalizing the error more fluently each round.</li>
-    </ul>
+    <p>The underlying quantity is the one <a class="xref" href="/concepts/generator-verifier-gap">the generator–verifier gap</a> names: an agent allowed to revise until it passes inherits the <em>verifier's</em> error rate. When the verifier is the generator, that rate is the generator's own blind spots, which is why no model upgrade fixes this class — the upgrade moves both sides of the comparison.</p>
 
     <div class="callout warn">
-      <p>Rule of thumb: <strong>if you cannot point to the external signal the critic consults, do not ship a reflection loop.</strong> A model grading itself on a task it cannot verify is theater that costs 2x latency. The fix is almost always "build a verifier," not "improve the critic prompt."</p>
+      <p>Rule of thumb, unchanged since 2023 and now better evidenced: <strong>if you cannot point to the external signal the critic consults, do not ship a reflection loop.</strong> The fix for a weak critic is almost never a better critic prompt. It is a verifier — and if building one is expensive, that expense is the honest price of the autonomy you were trying to buy.</p>
     </div>
   </div>
 
   <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The loop that works, and the history-rewriting hazard inside it.</h3>
+
+<pre class="standalone"><span class="c-cm"># Reflection with an external verifier: the only version with a reliable sign.</span>
+draft = generator.<span class="c-fn">produce</span>(task)
+<span class="c-kw">for</span> attempt <span class="c-kw">in</span> <span class="c-fn">range</span>(MAX_REVISIONS):          <span class="c-cm"># 1-3, not "until clean"</span>
+    verdict = <span class="c-fn">verify</span>(draft)                     <span class="c-cm"># tests / schema / tool -- NOT a model</span>
+    <span class="c-kw">if</span> verdict.ok:
+        <span class="c-kw">return</span> draft
+    critique = critic.<span class="c-fn">analyze</span>(task, draft, verdict.failures)
+    draft = generator.<span class="c-fn">revise</span>(task, draft, critique)   <span class="c-cm"># append; do not edit history</span>
+<span class="c-kw">return</span> draft, <span class="c-st">"budget_exhausted"</span>              <span class="c-cm"># a state, not a silent pass</span></pre>
+
+    <p><code class="inline">verify()</code> is the whole system, and the test for whether you have one is mechanical: can it fail a draft the generator is confident in? A compiler, a test suite, JSON-schema validation and a tool that returns an error all pass that test. A second model call grading the draft does not, and calling it a judge does not change the sign — <a class="xref" href="/deep-dives/evaluating-agents/judge-calibration-and-meta-evaluation">judge calibration</a> is what you would have to do to find out which way it is wrong.</p>
+
+    <p>The comment about not editing history is load-bearing on current APIs and is easy to miss. The natural implementation of "revise the draft" is to rewrite the assistant turn that contained it and re-send a tidier conversation. But Claude's documentation warns that "changing the system prompt, tools, or earlier messages can make later thinking blocks invalid", and thinking blocks carry a signature — an encrypted copy of the reasoning the model can pick up in a later turn. Rewrite the earlier turn and you can invalidate exactly the reasoning you were hoping to build on, with no error that says so. Append the critique and the revision as new turns; let compaction, not your loop, decide what to drop. <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/carrying-reasoning-across-tool-calls">Carrying reasoning across tool calls</a> is the adjacent case, where the same blocks have to survive a tool result.</p>
+
+    <p>Two further details earn their place. Make <strong>"no change needed" a first-class verdict</strong>, with the bar that ratification requires the external check to pass — otherwise a critic that cannot find anything invents something. And treat <strong>budget exhaustion as an outcome you return</strong>, not a loop that falls through to the last draft, because downstream code that cannot distinguish "verified" from "gave up" will treat them the same. <a class="xref" href="/deep-dives/architectures-and-patterns/tool-error-recovery">Tool-use loops and error recovery</a> covers the routing decision this is a special case of.</p>
+  </div>
+
+  <div class="step">
     <div class="step-num">STEP 5</div>
-    <h3>Design guidance that works in production.</h3>
+    <h3>Where the gains are now: across episodes, not inside one.</h3>
+
+    <p>If the intra-turn critique has largely been absorbed by the model, Reflexion's half of the pattern has not — because the model cannot do it for itself. A fresh session has no memory of last week's dead end, and the signature inside a thinking block survives a turn, not a task. The reflection that still has no substitute is the one that crosses an episode boundary: this approach failed, for this reason, in this environment.</p>
+
+    <p>That is also the version with a sharp edge, and the site has a whole essay on it. <a class="xref" href="/deep-dives/memory-and-context/remembering-what-failed">Remembering what failed</a> reports a 2026 study in which agents carrying standard reflection memory took seven to eight trials on tasks they solved in one with memory switched off, and lands on the rule that saves it: store the failure, never the agent's explanation of the failure. Read in the terms of Step 1, that rule is the same inequality — a recorded command and its exit status add information; a recorded narrative about why the model thinks it went wrong adds the model's priors back into the context under a label that makes them look like evidence.</p>
+
+    <p>So: persist the observation, let the model re-derive the lesson. If you need one sentence of narrative to make the record usable, write it as a field the next run may disagree with, not as a finding it inherits.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Design guidance for a loop you would ship.</h3>
 
     <ul>
-      <li><strong>Ground the critic in something external.</strong> Run the tests, validate the schema, execute the tool. Feed concrete failures, not "review this," into the critic.</li>
-      <li><strong>Separate generator and critic.</strong> Different prompt, ideally a different model or a strict structured rubric. A critic that shares the generator's blind spots cannot see them.</li>
-      <li><strong>Bound revisions hard (1–3).</strong> Gains are front-loaded; beyond a few rounds you mostly see drift and entrenchment. Stop on first pass or budget exhaustion.</li>
-      <li><strong>Make "no change needed" a first-class verdict.</strong> The critic must be able to ratify, with the bar that ratification requires the external check to pass.</li>
-      <li><strong>Persist Reflexion-style notes when episodes recur.</strong> If the same agent retries similar tasks, store the post-mortem and prepend it. This is where reflection's largest cross-episode gains live.</li>
+      <li><strong>Raise effort first.</strong> It is one parameter and the model spends it where the task needs it. Only when that curve flattens does a critique round have room to help. <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/when-reasoning-helps">When reasoning helps</a> has the floor-first escalation argument.</li>
+      <li><strong>Ground the critic in something that can say no.</strong> Run the tests, validate the schema, execute the tool. Feed concrete failures, never "review this".</li>
+      <li><strong>Separate generator and critic by more than a prompt.</strong> A different model, or a structured rubric with required fields. A critic that shares the generator's context shares its blind spots by construction.</li>
+      <li><strong>Bound revisions hard, at one to three.</strong> Gains are front-loaded; past a few rounds you are paying for drift and entrenchment, on a prefix that grows every pass.</li>
+      <li><strong>Log accuracy next to confidence.</strong> Entrenchment raises one and not the other, and a dashboard carrying only the first will show a reflection loop improving while it regresses.</li>
+      <li><strong>Spend the budget on selection where you can.</strong> If you have a verifier good enough to drive a critique loop, it is usually good enough to pick among samples instead, and <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/verifier-guided-search">verifier-guided search</a> shows the selector is where the unclaimed accuracy sits.</li>
     </ul>
 
-    <p>The honest tradeoff: <strong>reflection buys higher quality on verifiable tasks at roughly multiplicative latency/cost, and it buys a quality regression on tasks you cannot verify.</strong> It is the pattern most often deployed in the wrong place because "let the model double-check itself" sounds free. It is not free, and on unverifiable tasks it is negative.</p>
+    <div class="callout tip">
+      <p><strong>What to do.</strong> Open the one reflection loop you already run and answer a single question: name the thing the critic reads that the generator did not. If the answer is a tool result, a test, a validator or a diff against reality, keep the loop, bound it at three, and make sure it appends rather than rewrites. If the answer is "the draft", delete the loop, raise effort by one notch, and spend the saved call on a verifier you can run offline — then re-measure, because on a task you cannot verify the honest finding is often that the loop was costing you accuracy as well as money.</p>
+    </div>
   </div>
 </section>
