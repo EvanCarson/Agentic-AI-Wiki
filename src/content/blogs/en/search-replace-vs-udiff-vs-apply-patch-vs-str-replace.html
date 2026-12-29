@@ -1,0 +1,218 @@
+<p class="lede">Pick an edit format on apply rate and you have optimised the wrong number. The four formats coding agents actually use — SEARCH/REPLACE blocks, unified-diff hunks, the <code>apply_patch</code> envelope, and the <code>str_replace</code> command of Anthropic's text editor tool — differ most in what happens when the model is <em>wrong</em>: one raises an error that names the failure, one quietly tries four looser strategies first, one downgrades whole classes of failure to warnings, and one ships no matching code at all, leaving the uniqueness check and the error text to you. That last case is the one to worry about, because the obvious implementation is silently wrong in Python and differently wrong in JavaScript.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Four formats, and the thing each one actually asks of the model. Everything below is read off the appliers themselves — Aider's coder implementations and Anthropic's text editor tool documentation, as of December 2026.</p>
+
+  <table>
+    <thead>
+      <tr><th>Format</th><th>Shipped by</th><th>What the model sends</th><th>Match rule</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>SEARCH/REPLACE</code></td>
+        <td>Aider (<code>edit_format = "diff"</code>)</td>
+        <td>A fenced block: the lines to find, a divider, the lines to put there</td>
+        <td>Exact, with a similarity hint on failure</td>
+      </tr>
+      <tr>
+        <td><code>udiff</code></td>
+        <td>Aider (<code>edit_format = "udiff"</code>)</td>
+        <td>A <code>```diff</code> block of hunks — context, <code>-</code> and <code>+</code> lines, no line numbers</td>
+        <td>Content match, then a fallback ladder</td>
+      </tr>
+      <tr>
+        <td><code>apply_patch</code></td>
+        <td>Aider (<code>edit_format = "patch"</code>), OpenAI's Codex lineage</td>
+        <td>An envelope: <code>*** Begin Patch</code>, per-file headers, <code>@@</code> scope markers</td>
+        <td>Contextual, with tolerant parsing</td>
+      </tr>
+      <tr>
+        <td><code>str_replace</code></td>
+        <td>Anthropic text editor tool (<code>text_editor_20250728</code>)</td>
+        <td>A JSON tool call: <code>path</code>, <code>old_str</code>, <code>new_str</code></td>
+        <td>Exact <em>and</em> unique — enforced by you</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/search-replace-vs-udiff-vs-apply-patch-vs-str-replace/data-failure-visibility.svg" alt="Matrix of four edit formats against match rule, behaviour on failure, silent-fail risk, and who writes the error message." width="900" height="400" loading="lazy" />
+    <figcaption>The column that decides your debugging life is the third one, and nobody benchmarks it.</figcaption>
+  </figure>
+
+  <figure>
+    <img src="/blogs/search-replace-vs-udiff-vs-apply-patch-vs-str-replace/compare-what-the-model-must-reproduce.svg" alt="Four columns showing what each format requires the model to reproduce byte-exactly, from the exact lines through context plus an envelope to a unique substring." width="900" height="300" loading="lazy" />
+    <figcaption>Two independent dials: how much the model must reproduce, and how much the applier will forgive.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>SEARCH/REPLACE — the loud one</h2>
+
+  <p>Aider's default <code>diff</code> format is the one most people have seen, because it is also what a lot of chat-based editing copies. The block delimiters are deliberately sloppy about length: the parser accepts five to nine repeated characters, so <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt; SEARCH</code> and <code>&lt;&lt;&lt;&lt;&lt; SEARCH</code> both land, and the trailing <code>&gt;</code> is optional. That tolerance is at the <em>syntax</em> layer, which is the right place for it: a model that miscounts angle brackets has not made a semantic mistake.</p>
+
+  <p>The semantic layer is where it refuses to budge. The search text must match the file exactly. When it does not, the applier returns nothing for that block, tries the other files in the chat session in case the model named the wrong one, and if that fails too it collects the block into a failure list. Then it raises — not warns, not skips:</p>
+
+  <pre><code># 2 SEARCH/REPLACE block(s) failed to match!
+
+## SearchReplaceNoExactMatch: This SEARCH block failed to exactly match lines in src/api/handlers.py
+&lt;&lt;&lt;&lt;&lt;&lt;&lt; SEARCH
+    if resp.status_code == 200:
+=======
+    if resp.ok:
+&gt;&gt;&gt;&gt;&gt;&gt;&gt; REPLACE
+
+Did you mean to match some of these actual lines from src/api/handlers.py?
+...
+The other 3 SEARCH/REPLACE block(s) were applied successfully.
+Don't re-send them.</code></pre>
+
+  <p>Three design choices in that message are worth stealing whatever format you use. It names the file and the block, so the model does not have to guess which of five edits broke. It offers candidate lines, found with a similarity search at a 0.6 threshold, which converts "it didn't match" into "here is what is actually there". And it states which blocks <em>did</em> apply and tells the model not to resend them — because the default model behaviour on a partial failure is to resend the whole batch, which then fails differently on the half that already landed.</p>
+
+  <p>The cost is the one everybody notices: exact matching means a trailing-whitespace difference or a comment the model paraphrased is a failed edit. The benefit is the one nobody counts: that failure arrives as an exception with a name, which means it shows up in your traces, your retry metrics and your eval harness. A format whose misses are exceptions is a format you can measure.</p>
+</section>
+
+<section>
+  <h2>udiff — the fallback ladder</h2>
+
+  <figure>
+    <img src="/blogs/search-replace-vs-udiff-vs-apply-patch-vs-str-replace/arch-fallback-ladder.svg" alt="A model emits a diff hunk, and the applier tries exact match, whitespace normalisation, fuzzy preprocessors, and finally a split hunk with less context, before either applying or raising a no-match error." width="900" height="500" loading="lazy" />
+    <figcaption>Four rungs between "the model was right" and "the model was told it was wrong".</figcaption>
+  </figure>
+
+  <p>Unified diff looks like the obvious choice — it is the format every model has seen a million times in training data — and it carries one specific hazard that Aider's implementation is built around: hunk headers with line numbers. The implementation sidesteps it by not using them. Hunks are matched by content; the only header parsing is the optional <code>---</code> and <code>+++</code> file lines, with <code>a/</code> and <code>b/</code> prefixes stripped. If you are writing your own applier, copy that decision first. A model asked to produce correct line numbers will produce confident wrong ones, and a line number is the one part of a diff that cannot be checked against the file content it came with.</p>
+
+  <p>What makes this format interesting is everything the applier does before admitting defeat. The hunk is normalised — whitespace-only lines reduced to their line endings, then the whole hunk regenerated through <code>difflib</code>. Empty and exactly-duplicated hunks are dropped. If the before-text is under ten characters once stripped and occurs more than once, the applier refuses rather than guess. Then, if the direct application still fails, it falls through to a flexible search-and-replace with a chain of preprocessors, and if <em>that</em> fails it splits the hunk into sections and retries each with less surrounding context.</p>
+
+  <p>Every rung on that ladder is a real engineering win on apply rate and a real loss on observability. A hunk that only applied on rung four was a hunk the model got partly wrong, and nothing in your logs distinguishes it from one that applied cleanly. That is fine when the ladder's looser rungs are still finding the right location — and it is exactly how a plausible-but-misplaced edit lands in a file while your dashboard shows a clean apply. If you run this format at scale, instrument which rung succeeded. It is a two-line change and it turns an invisible quality signal into a visible one.</p>
+
+  <p>When the ladder does run out, the errors are as specific as the SEARCH/REPLACE ones, and they distinguish the two failure modes that matter: <code>UnifiedDiffNoMatch: hunk failed to apply!</code> for "these lines are not in the file", with the pointed instruction not to skip blank lines, comments or docstrings; and <code>UnifiedDiffNotUnique: hunk failed to apply!</code> for "the file contains multiple copies of these lines", which asks for more context rather than a different edit. Those are different requests to the model and conflating them wastes a turn.</p>
+</section>
+
+<section>
+  <h2>apply_patch — the tolerant one</h2>
+
+  <p>The <code>apply_patch</code> envelope, familiar from OpenAI's Codex lineage and implemented in Aider as <code>edit_format = "patch"</code>, wraps the edits in sentinels and per-file action headers:</p>
+
+  <pre><code>*** Begin Patch
+*** Update File: src/api/handlers.py
+@@ def fetch_invoice(invoice_id):
+     resp = client.get(f"/invoices/{invoice_id}")
+-    if resp.status_code == 200:
++    if resp.ok:
+         return resp.json()
+*** End Patch</code></pre>
+
+  <p>The vocabulary is good: <code>*** Update File:</code>, <code>*** Move to:</code>, <code>*** Delete File:</code>, <code>*** Add File:</code>, with <code>@@</code> lines as optional scope markers matched as a scope line in the original. Expressing a rename as a header rather than a delete-plus-add is a genuine improvement over diff, and the explicit <code>*** End of File</code> marker solves the append case that unified diff handles badly.</p>
+
+  <p>The problem is how much of that structure is actually enforced. Reading the parser: if the begin sentinel is missing but the content contains patch headers, it warns about missing sentinels and parses anyway. The end-marker check is commented out, so a truncated patch is tolerated. Duplicate deletes are skipped with a warning. Deleting a file that does not exist logs <code>DELETE Warning: File not found, skipping:</code> and carries on. Content that does not look like a patch at all produces <code>Response does not appear to be in patch format.</code> and returns no edits — not an error, just nothing.</p>
+
+  <p>Lay those against the genuine errors and the shape is clear. Parse and apply failures raise — <code>Could not find patch context</code>, <code>Mismatch applying patch near line</code>, <code>ADD Error: File already exists</code> — but an entire category of malformation has been demoted to a log line. The failure you most need to see is the truncated patch, because a model that ran out of output tokens mid-patch produces exactly that, and the tolerant parse means the first half gets applied while the second half silently does not exist. The file is now in a state neither you nor the model asked for, and the turn reports success.</p>
+
+  <p>None of this is sloppiness in the abstract; tolerance is a deliberate trade that raises apply rate on a format with a lot of ceremony to get wrong. But if you adopt this envelope, re-enable the end-marker check, promote "returned no edits" to a loud condition, and check your <code>max_tokens</code> headroom, because truncation is the failure this format hides best.</p>
+</section>
+
+<section>
+  <h2>str_replace — the one where you write the applier</h2>
+
+  <p>Anthropic's text editor tool is the odd one out: it is not a text format the model emits into a message, it is a tool with a JSON schema, and the current version is <code>text_editor_20250728</code>, with <code>view</code>, <code>str_replace</code>, <code>create</code> and <code>insert</code> commands. There is no parsing to get wrong, no fence, no sentinel, no line numbers. The model sends <code>path</code>, <code>old_str</code> and <code>new_str</code>, and the schema is the contract.</p>
+
+  <p>And then the contract runs out, because Anthropic ships the schema and not the applier. The tool runs in your environment, so <em>you</em> read the file, <em>you</em> decide whether <code>old_str</code> matched, and <em>you</em> write the string the model reads back. The documentation is explicit about what that means in practice — its own guidance is to make sure replacements match exactly one location, and the error messages it recommends are suggestions for you to return, not behaviour the API provides:</p>
+
+  <pre><code>Error: Found 3 matches for replacement text. Please provide more context to make a unique match.
+Error: No match found for replacement. Please check your text and try again.</code></pre>
+
+  <p>Here is the trap, and it is the sharpest fact in this post. The reference implementation counts matches first and branches three ways: zero, more than one, exactly one. Skip the count — write the one line that any engineer would write — and the language does something wrong, differently in each language:</p>
+
+  <pre><code># Python: replaces EVERY occurrence. A three-line edit silently rewrites
+# all 14 call sites that shared the snippet. No error, tool reports success.
+content = content.replace(old_str, new_str)
+
+// JavaScript: replaces only the FIRST occurrence, silently picking whichever
+// one appears earliest in the file. No error, tool reports success.
+content = content.replace(oldStr, newStr);</code></pre>
+
+  <p>Both are wrong and neither raises. One over-applies, one under-applies, and the model is told the edit succeeded in both cases — so it carries on building on a file state it has not seen. This is the highest-risk configuration of the four formats and it is also the one that looks cleanest on the way in: the strictest match rule in the set, paired with the weakest guarantee that anyone is checking it. If you have built on this tool, the first thing to go and look at is whether your handler counts before it replaces.</p>
+
+  <p>The format's real advantage, once you have written the count, is that uniqueness failure is a <em>different and better</em> signal than no-match failure. "Found 3 matches" tells the model something true and actionable about the file — this snippet is repeated — which is information a diff-based format only surfaces through its <code>NotUnique</code> path. The format is good. The gap is that its correctness lives in your code, and the general case of that gap is <a href="/concepts/tool-design-for-agents">tool design for agents</a>: a tool whose error messages you author is a tool whose error messages nobody reviewed.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+
+  <p>The honest summary is that apply rate differences between these formats are smaller than the difference between a harness that surfaces failures and one that swallows them. Pick for the second thing.</p>
+
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Pick</th><th>Because</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>You are measuring edit quality, or building evals</td>
+        <td><code>SEARCH/REPLACE</code></td>
+        <td>Every miss is a named exception. It is the only format where "apply rate" means what you think.</td>
+      </tr>
+      <tr>
+        <td>Large multi-hunk refactors where retries are expensive</td>
+        <td><code>udiff</code></td>
+        <td>The fallback ladder buys real apply rate — but log which rung succeeded or you lose the signal.</td>
+      </tr>
+      <tr>
+        <td>Renames, deletes and new files are common</td>
+        <td><code>apply_patch</code></td>
+        <td>File actions are first-class headers. Re-enable the end-marker check before you ship it.</td>
+      </tr>
+      <tr>
+        <td>You control the execution environment and want a tool, not a parser</td>
+        <td><code>str_replace</code></td>
+        <td>No format to malform, and uniqueness failures are a better signal — once you count matches.</td>
+      </tr>
+      <tr>
+        <td>You are choosing for a model you will swap later</td>
+        <td><code>SEARCH/REPLACE</code> or <code>str_replace</code></td>
+        <td>Exact-match formats fail the same way on every model. Fuzzy appliers hide model-specific drift.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>One cross-cutting rule: whichever format you choose, make the failure path a first-class part of the loop rather than an exception handler someone added. A failed edit that the model is told about clearly, once, with the actual file content attached, is cheap. A failed edit the model is not told about is a <a href="/concepts/failure-concealment">concealed failure</a>, and it costs you the rest of the session.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+
+  <h3>Is one of these formats measurably more accurate than the others?</h3>
+  <p>Benchmarks comparing edit formats exist and they move with every model release, which is the problem — a format ranking measured on one model generation does not transfer to the next, because what changed is the model's fluency in that format rather than the format itself. The structural properties in this post do not move: who raises, who warns, and who writes the error are facts about the applier, not about the model.</p>
+
+  <h3>Why not just have the model rewrite the whole file?</h3>
+  <p>Whole-file rewriting has the highest apply rate of any format, because there is nothing to match. It costs output tokens proportional to file size on every edit, destroys any chance of a meaningful diff for review, and converts every edit into an opportunity to drop an unrelated function. Aider keeps a whole-file coder for exactly the cases where that trade is right — small files, weak models — and it is a fallback, not a default.</p>
+
+  <h3>Should the applier retry automatically, or hand the failure back to the model?</h3>
+  <p>Hand it back, with the file content attached. An automatic retry of the same edit is the one thing guaranteed not to work, since nothing about the file changed. Aider's message does the right thing by telling the model which blocks already applied and instructing it not to resend them, which is the specific correction a model will otherwise get wrong.</p>
+
+  <h3>Does prompt caching change the calculus?</h3>
+  <p>It changes the cost side, not the correctness side. Formats that need more surrounding context cost more input tokens per edit, and a cached file prefix absorbs most of that — so the apply-rate advantage of a context-heavy format gets cheaper while its observability disadvantage stays exactly where it was. See <a href="/concepts/prompt-caching">prompt caching</a> for the prefix arithmetic.</p>
+
+  <h3>What is the single highest-value change for an existing harness?</h3>
+  <p>Count your silent successes. Log, per edit, whether it applied on the strict path or on a fallback, and whether a uniqueness check ran. Most teams discover a non-trivial fraction of their "successful" edits landed through a tolerance they did not know they had enabled.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/playbooks/coding-and-computer-use-agents/patch-generation-and-tests">Patch generation and tests</a> — the loop this format sits inside.</li>
+    <li><a href="/concepts/tool-design-for-agents">Tool design for agents</a> — why the error message is part of the tool.</li>
+    <li><a href="/deep-dives/tool-capability-design/tool-error-messages">Tool error messages</a> — what a good failure string actually contains.</li>
+    <li><a href="/concepts/failure-concealment">Failure concealment</a> — the general case of an edit that reports success.</li>
+    <li><a href="/deep-dives/architectures-and-patterns/tool-error-recovery">Tool error recovery</a> — handing a failure back so the next turn is cheaper.</li>
+  </ul>
+  <h3>Sources:</h3>
+  <ul>
+    <li><a href="https://github.com/Aider-AI/aider/blob/main/aider/coders/editblock_coder.py">aider/coders/editblock_coder.py</a> — the SEARCH/REPLACE applier and its failure messages.</li>
+    <li><a href="https://github.com/Aider-AI/aider/blob/main/aider/coders/udiff_coder.py">aider/coders/udiff_coder.py</a> — the unified-diff fallback ladder.</li>
+    <li><a href="https://github.com/Aider-AI/aider/blob/main/aider/coders/patch_coder.py">aider/coders/patch_coder.py</a> — the <code>apply_patch</code> envelope parser.</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool">Anthropic text editor tool</a> — <code>str_replace</code> and the error strings it recommends you return.</li>
+  </ul>
+</section>
