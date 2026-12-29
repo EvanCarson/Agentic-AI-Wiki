@@ -1,0 +1,134 @@
+<section class="phase">
+  <div class="phase-num">M17</div>
+  <div class="week">Deep Dive &middot; Memory &amp; Context Engineering</div>
+  <h2>Append-only stopped being a style preference: the prefix check made it a wire rule.</h2>
+  <p class="goal">If your harness writes today's date into the system prompt, your conversations break at midnight — not slowly, and on the newest models not quietly either. Every thinking block now carries a fingerprint of everything that preceded it, and on Claude Opus 5.6, Sonnet 5.6 and Fable 5.2 a mismatch is a 400; on the generation before it, the same mismatch can sail through with no error at all, billed, with the model reasoning over a prefix that no longer exists. The upgrade does not introduce the bug. It reveals one you have been shipping.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>What the fingerprint covers, and why it is bigger than you think.</h3>
+
+    <p>A thinking block's <em>prefix</em> is everything the model could see when it produced that block: the <code class="inline">system</code> prompt, the <code class="inline">tools</code> array, and every earlier message. Models with preserved thinking record a fingerprint of that prefix inside the block's <code class="inline">signature</code> — the same opaque field you were already handing back per <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/carrying-reasoning-across-tool-calls">carrying reasoning across tool calls</a>. On every request that returns thinking blocks to such a model, the API recomputes and compares. Anthropic's own framing is the useful one: <em>the prefix check is similar to prompt caching, except that a change makes the thinking after it invalid instead of only missing the cache.</em></p>
+
+    <p>Hold that comparison, because it tells you how to find your exposure. The set of edits that break a prefix check is close to the set of edits that break a cache prefix — and most teams have already measured the second one. The difference is the consequence. A cache miss costs money. A prefix mismatch costs correctness.</p>
+
+    <p>What counts as a change is granular to the point of being startling. One word of a tool description. Inserting, moving, deleting or rewording an earlier message, whatever its role. Changing text that sits before a thinking block <em>within the same message</em>. And a structural rule with no analogue in caching: the thinking you send must be an unbroken run — every block except the first must have the same preceding thinking block it had when Claude produced it. You may drop the oldest blocks, or the newest, or all of them. You may not drop one from the middle.</p>
+
+    <p>What does not count is worth memorising too, because it is where the false alarms live:</p>
+
+    <ul>
+      <li><code class="inline">model</code>, <code class="inline">effort</code>, <code class="inline">max_tokens</code>, <code class="inline">tool_choice</code>, <code class="inline">metadata</code>, <code class="inline">thinking.display</code> and the other request parameters — only <code class="inline">system</code>, <code class="inline">tools</code> and messages are compared.</li>
+      <li>JSON formatting and key order — the comparison is over parsed JSON, not its text. A gateway that re-serialises your request is fine; one that re-<em>words</em> it is not.</li>
+      <li><code class="inline">cache_control</code> markers, which say where to cache rather than what Claude reads.</li>
+      <li>A tool declared with <code class="inline">defer_loading: true</code> that nothing has referred to yet — it is not in context until something pulls it in.</li>
+    </ul>
+
+    <p>The check is also stateless with respect to sessions. It compares content against each block's own record, not against your last request, and it knows nothing about IDs or users. The same content in a new request, or in a fork of the conversation, passes. That is a genuinely useful property: branching a conversation is safe, and it is <em>editing</em> that is not.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The silent pass is the dangerous outcome, not the 400.</h3>
+
+    <p>Here is the table that should drive your migration plan. What a failed prefix check does depends on which model you sent the request to.</p>
+
+<pre class="standalone"><span class="c-cm"># Failed prefix check, prefix_mismatch_behavior unset (Claude API, Dec 2026)</span>
+
+claude-fable-5-2     <span class="c-err">400</span>   <span class="c-cm"># deterministic rejection</span>
+claude-mythos-5-2    <span class="c-err">400</span>
+claude-mythos-5-1    <span class="c-err">400</span>
+claude-opus-5-6      <span class="c-err">400</span>
+claude-sonnet-5-6    <span class="c-err">400</span>
+
+claude-fable-5-1     <span class="c-atk">400 or nothing</span>
+claude-opus-5-5      <span class="c-atk">400 or nothing</span>
+claude-sonnet-5-5    <span class="c-atk">400 or nothing</span>
+claude-haiku-5-5     <span class="c-atk">400 or nothing</span>
+
+<span class="c-out"># "nothing" means: the invalid blocks reach the model as ordinary input,</span>
+<span class="c-out"># you are billed for them, and Claude reasons from a prefix that changed.</span></pre>
+
+    <p>Read the second group again. On a "possible 400" model, a request that fails the check may simply succeed. There is no warning, no header, no field in the default response that tells you it happened. You get a 200, a plausible answer, and an invoice that includes tokens for reasoning the model derived from content you have since replaced. The agent is not broken in a way that trips an alert; it is subtly working from a stale premise, which is the same failure surface as a poisoned memory with nobody attacking you.</p>
+
+    <p>Then note what upgrading does. Move that workload from Opus 5.5 to Opus 5.6 and every silent pass becomes a hard 400. Teams read that as "the new model broke our integration". It did not. The new model started telling the truth about a bug that was already costing them answers, and the rollback that makes the errors go away also restores the silence. If your <a class="xref" href="/operations/agentops/model-deprecation-and-migration">model migration</a> checklist has one new line this quarter, this is it.</p>
+
+    <div class="callout warn">
+      <p>On Amazon Bedrock and on Google-managed Claude on Google Cloud, which of the two behaviours you get on those models depends on <em>when your account or project first used any Claude model there</em> — the 400 applies to AWS accounts and Google Cloud projects whose first use was on or after 31 August 2026. Two teams in the same company, same model, same code, different answers, because one of them opened the account earlier. Do not reason from a colleague's experiment.</p>
+    </div>
+
+    <p>One more asymmetry: on the Message Batches API, items that leave the behaviour unset get no error, and the API can drop the failing blocks. So the same conversation can hard-fail interactively and quietly degrade in your nightly batch, which is exactly the wrong way round for finding the problem.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Measure it before you argue about it.</h3>
+
+    <p>You do not have to reason about whether your harness is append-only. There is a direct measurement, it is read-only, and it changes nothing the model receives. Send the <code class="inline">thinking-binding-controls-2026-08-01</code> beta header, leave <code class="inline">prefix_mismatch_behavior</code> unset, and log the response's <code class="inline">input_transformations</code> array. Every block that failed the check and reached the model anyway gets its own entry.</p>
+
+<pre class="standalone"><span class="c-cm"># One entry per thinking block that failed the check and was let through.</span>
+{
+  <span class="c-st">"input_transformations"</span>: [
+    {
+      <span class="c-st">"type"</span>:   <span class="c-st">"thinking_mismatch_allowed"</span>,
+      <span class="c-st">"path"</span>:   <span class="c-st">"messages.1.content.0"</span>,
+      <span class="c-st">"reason"</span>: <span class="c-st">"prefix_binding_mismatch"</span>
+    }
+  ]
+}
+
+<span class="c-out"># Empty array = nothing failed on this request. Non-empty = you have the bug,</span>
+<span class="c-out"># and `path` points at the exact block, so you can diff its prefix.</span></pre>
+
+    <p>Treat the count of <code class="inline">thinking_mismatch_allowed</code> entries per thousand requests as a first-class metric alongside whatever else you pull in <a class="xref" href="/operations/evaluation-and-observability/tracing-and-observability">tracing and observability</a>. It is the only signal that distinguishes "we are append-only" from "we are on a model that forgives us". A team that has never seen a 400 and has never logged this array knows nothing about which of the two it is.</p>
+
+    <p>There is also a one-shot diagnostic for the ambiguous models. Take a conversation holding a thinking block from the model in question, change or add the system prompt, and send it with the beta header and the setting unset. A 400 saying <code class="inline">bound to a different conversation</code> means you get errors; a 200 with <code class="inline">thinking_mismatch_allowed</code> entries means you get silence; an empty array means your test conversation had no qualifying block and the experiment proved nothing. The result describes that one request and promises nothing about the next, which is why the documented advice is to handle both outcomes rather than branch on the answer.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The three habits, and the four places harnesses violate them.</h3>
+
+    <p>The fix is small and it is structural. Build <code class="inline">system</code> and <code class="inline">tools</code> once per conversation and send that same copy every time. Return each assistant turn exactly as the API gave it, including thinking blocks whose text is empty. Put every update in a new message at the end and leave it there. Code that does those three things cannot fail the prefix check.</p>
+
+    <p>Almost every harness violates at least one, and usually for a reason that looked like good engineering at the time:</p>
+
+    <ul>
+      <li><strong>A system prompt assembled per turn.</strong> Today's date, the current mode, the user's plan tier, the contents of an instruction file. Each is a template variable that mutates under you. The canonical case is the date: at midnight it changes, the prefix of every existing thinking block changes with it, and the next request can fail. The fix is not to stop telling the model the date — it is to say it in a message at the end, or as a <code class="inline">role: "system"</code> entry appended to <code class="inline">messages</code>, where new information belongs.</li>
+      <li><strong>A tools array that grows when a server connects.</strong> This is the one that bites agent platforms hardest, because gaining tools mid-conversation is the entire point of a dynamic tool surface. Adding, removing or rewording a tool changes <code class="inline">tools</code>, which is in every block's prefix. Announce tool changes in a system message instead, and with the MCP connector pin each server's tool list — the API compares what it <em>fetched</em> for a remote tool list, not the reference you sent, so an upstream server that edits one description invalidates your history without your code changing at all. That is the same class of exposure as <a class="xref" href="/operations/agentops/third-party-tool-drift">third-party tool drift</a>, now with a 400 attached.</li>
+      <li><strong>Client-side history trimming.</strong> Summarising or collapsing older turns while keeping the recent ones is the standard move, and it is precisely the edit the check forbids. The distinction that saves you: compaction at a token threshold and context editing change only what Claude <em>reads</em>, so they never count — after a threshold compaction block the API compares only the messages from that block onward, plus <code class="inline">system</code> and <code class="inline">tools</code>. Server-side trimming is free; hand-rolled trimming is not. If you have your own compactor, see <a class="xref" href="/deep-dives/memory-and-context/context-compaction">context compaction</a> for where the line now falls, and strip the kept turns' thinking rather than rewriting their text.</li>
+      <li><strong>Something in the middle rewriting the request.</strong> A retry wrapper that re-renders the prompt, a proxy that normalises whitespace, a gateway that injects a policy preamble into <code class="inline">system</code>. Parsed-JSON comparison means re-serialising is safe and rewording is not, and the team that owns the gateway is usually not the team seeing the 400. If your traffic passes through an <a class="xref" href="/concepts/ai-gateways">AI gateway</a>, diff what it sends against what you sent before you debug anything else.</li>
+    </ul>
+
+    <p>Note who is exempt, because it explains why this is invisible in so many teams: if Claude Code, claude.ai or Claude Managed Agents owns your history, or the Agent SDK does and the system prompt you hand it stays the same, you have nothing to change. The exposure is concentrated in exactly the place that feels most like engineering — a hand-built loop over the Messages API, which is most of what <a class="xref" href="/concepts/agent-harness">an agent harness</a> is.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>What the escape hatch actually buys, and what it costs.</h3>
+
+    <p>The same beta header that gives you <code class="inline">input_transformations</code> also gives you <code class="inline">thinking.block_binding.prefix_mismatch_behavior</code>, with two values worth knowing.</p>
+
+    <p><code class="inline">"error"</code> makes every failure a 400 that names the first invalid block, on every model. That is the setting to run in staging and in CI: it converts the ambiguous group into the deterministic group, so your tests see the same thing your production will see after the next upgrade. It costs nothing and it is the single highest-value line in this essay for a team that has not started.</p>
+
+    <p><code class="inline">"drop_block"</code> makes the API drop invalid blocks and succeed. You are not billed for the dropped blocks. It is the documented way to recover a conversation that has already 400'd — send it on that conversation's later requests and it will run again. But it is a recovery tool, not a configuration: dropping thinking has its own cost, and a conversation that keeps running with its reasoning removed is a conversation whose later turns re-derive from the visible messages alone. Blocks that failed stay invalid on every later request that carries them while the change is still in place, and the setting applies only to the request it rides on — so "set <code class="inline">drop_block</code> globally" is not a fix, it is a way to stop seeing the problem while continuing to have it.</p>
+
+    <div class="callout">
+      <p>One interaction to remember if you have read <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/turning-thinking-off">turning thinking off</a>: sending <code class="inline">block_binding</code> with thinking off — either <code class="inline">"disabled"</code> or <code class="inline">"between_tools"</code> — is a 400 on every model. The two levers are mutually exclusive, so a harness that reaches for both at once gets neither.</p>
+    </div>
+
+    <p>Two newer wrinkles are worth flagging for anyone building at the edges. With async tools, the prefix check also compares each tool call that was still running at a block and that call's last result before it — so the partial-order trajectory those tools create is in scope, not exempt from it. And for a file sent by URL, the API compares what it fetched rather than the URL you wrote, which makes a mutable remote file a silent invalidator in the same way a mutable tool list is. Both are the general lesson of <a class="xref" href="/concepts/pinning-and-verification">pinning and verification</a> arriving in a new place: anything your request points at by reference is content you did not pin.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>The reframe worth keeping.</h3>
+
+    <p>It is tempting to file this as vendor trivia — a beta header, an error string, a table of model behaviours. The durable part is the shape. A conversation used to be a mutable document your harness rendered fresh on every turn, and treating it that way was not merely tolerated, it was how every tutorial taught the loop. It is now an append-only log with per-entry integrity, and the provider verifies it.</p>
+
+    <p>That is a real constraint and it buys something real. If history cannot be rewritten underneath the model's reasoning, then the reasoning you are sending back actually belongs to the conversation you are sending it in — which is the precondition for replaying a run, for comparing two runs, and for trusting a trace at all. Teams that already write their context append-only for cache reasons, as <a class="xref" href="/concepts/context-engineering">context engineering</a> argues they should, get the correctness property for free. Teams that rebuild the window every turn were paying for it twice already, in cache misses, and are now paying a third time.</p>
+
+    <div class="callout tip">
+      <p>Do three things this week. Set <code class="inline">prefix_mismatch_behavior</code> to <code class="inline">"error"</code> everywhere outside production, so the ambiguous models behave like the strict ones in your tests. Turn on the <code class="inline">thinking-binding-controls-2026-08-01</code> header in production, leave the setting unset, and alert on any non-empty <code class="inline">input_transformations</code>. Then grep for every place your code writes to <code class="inline">system</code> or <code class="inline">tools</code> after the first turn — that grep is your bug list, it is usually three to five lines long, and every one of them is a message you should be appending instead.</p>
+    </div>
+  </div>
+</section>

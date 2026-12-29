@@ -1,0 +1,218 @@
+<p class="lede">按「应用成功率」来挑编辑格式，你优化的就是错的那个数。编码智能体真正在用的这四种格式——SEARCH/REPLACE 块、unified-diff hunk、<code>apply_patch</code> 信封，以及 Anthropic 文本编辑器工具的 <code>str_replace</code> 命令——差别最大的地方在于：模型<em>写错</em>的时候会发生什么。一种会抛出点名失败的错误；一种会先悄悄尝试四种越来越宽松的策略；一种把整整一类故障降级成警告；还有一种根本不附带任何匹配代码，把唯一性检查和错误文案都留给你。最后这一种才是要操心的，因为那个显而易见的实现在 Python 里是静默错的，在 JavaScript 里则错得不一样。</p>
+
+<section>
+  <h2>一览</h2>
+  <p>四种格式，以及每一种真正向模型要求的东西。以下内容全部读自应用器本身——Aider 的各个 coder 实现，以及 Anthropic 文本编辑器工具的文档，截至 2026 年 12 月。</p>
+
+  <table>
+    <thead>
+      <tr><th>格式</th><th>出自</th><th>模型发什么</th><th>匹配规则</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>SEARCH/REPLACE</code></td>
+        <td>Aider（<code>edit_format = "diff"</code>）</td>
+        <td>一个围栏块：要找的那几行、一条分隔线、要放进去的那几行</td>
+        <td>精确匹配，失败时附近似行提示</td>
+      </tr>
+      <tr>
+        <td><code>udiff</code></td>
+        <td>Aider（<code>edit_format = "udiff"</code>）</td>
+        <td>一个 <code>```diff</code> 块，内含若干 hunk——上下文行、<code>-</code> 与 <code>+</code> 行，不带行号</td>
+        <td>按内容匹配，然后走一道回退阶梯</td>
+      </tr>
+      <tr>
+        <td><code>apply_patch</code></td>
+        <td>Aider（<code>edit_format = "patch"</code>）、OpenAI Codex 一脉</td>
+        <td>一个信封：<code>*** Begin Patch</code>、逐文件头、<code>@@</code> 作用域标记</td>
+        <td>按上下文匹配，解析相当宽容</td>
+      </tr>
+      <tr>
+        <td><code>str_replace</code></td>
+        <td>Anthropic 文本编辑器工具（<code>text_editor_20250728</code>）</td>
+        <td>一次 JSON 工具调用：<code>path</code>、<code>old_str</code>、<code>new_str</code></td>
+        <td>既要精确<em>又要</em>唯一——由你来执行</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/search-replace-vs-udiff-vs-apply-patch-vs-str-replace/data-failure-visibility.svg" alt="四种编辑格式对照匹配规则、失败时的行为、静默失败风险，以及错误信息由谁来写的矩阵图。" width="900" height="400" loading="lazy" />
+    <figcaption>真正决定你调试生活的是第三列，而没有人给它跑基准。</figcaption>
+  </figure>
+
+  <figure>
+    <img src="/blogs/search-replace-vs-udiff-vs-apply-patch-vs-str-replace/compare-what-the-model-must-reproduce.svg" alt="四列图，展示每种格式要求模型逐字节复现的东西：从「确切的那几行」到「上下文加信封」再到「一个唯一子串」。" width="900" height="300" loading="lazy" />
+    <figcaption>两个互相独立的旋钮：模型必须复现多少，以及应用器愿意原谅多少。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>SEARCH/REPLACE——嗓门大的那个</h2>
+
+  <p>Aider 默认的 <code>diff</code> 格式是大多数人见过的那一个，因为很多基于聊天的编辑也在抄它。它的块分隔符在长度上是故意马虎的：解析器接受五到九个重复字符，所以 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt; SEARCH</code> 和 <code>&lt;&lt;&lt;&lt;&lt; SEARCH</code> 都收，末尾那个 <code>&gt;</code> 也是可选的。这份宽容待在<em>语法</em>层，而这正是它该待的地方：一个数错了尖括号的模型，并没有犯语义错误。</p>
+
+  <p>语义层则寸步不让。搜索文本必须与文件精确匹配。匹配不上时，应用器对那个块返回空，去试会话里的其他文件（以防模型点错了文件名），如果还不行，就把这个块收进失败清单。然后它会抛错——不是警告，也不是跳过：</p>
+
+  <pre><code># 2 SEARCH/REPLACE block(s) failed to match!
+
+## SearchReplaceNoExactMatch: This SEARCH block failed to exactly match lines in src/api/handlers.py
+&lt;&lt;&lt;&lt;&lt;&lt;&lt; SEARCH
+    if resp.status_code == 200:
+=======
+    if resp.ok:
+&gt;&gt;&gt;&gt;&gt;&gt;&gt; REPLACE
+
+Did you mean to match some of these actual lines from src/api/handlers.py?
+...
+The other 3 SEARCH/REPLACE block(s) were applied successfully.
+Don't re-send them.</code></pre>
+
+  <p>这条消息里有三处设计选择，无论你用哪种格式都值得抄走。它点出了文件名和具体的块，于是模型不必在五处编辑里猜是哪一处断了。它给出了候选行——用一次相似度搜索、阈值 0.6 找出来的——把「没匹配上」变成了「文件里实际写的是这个」。而且它说清了哪些块<em>确实</em>应用成功了，并要求模型不要重发——因为模型在部分失败时的默认行为就是把整批重发一遍，而那会在已经落地的那一半上以另一种方式失败。</p>
+
+  <p>代价是人人都会注意到的那一个：精确匹配意味着一处行尾空格的差异、或者一句被模型转述过的注释，就是一次失败的编辑。好处则是没人在算的那一个：那次失败是以一个<em>有名字的异常</em>抵达的，这意味着它会出现在你的追踪里、你的重试指标里、你的评测装置里。一个「未命中即异常」的格式，是一个你能度量的格式。</p>
+</section>
+
+<section>
+  <h2>udiff——回退阶梯</h2>
+
+  <figure>
+    <img src="/blogs/search-replace-vs-udiff-vs-apply-patch-vs-str-replace/arch-fallback-ladder.svg" alt="模型发出一个 diff hunk，应用器依次尝试精确匹配、空白归一化、模糊预处理器，最后把 hunk 拆开、用更少上下文重试，然后要么应用成功、要么抛出未匹配错误。" width="900" height="500" loading="lazy" />
+    <figcaption>在「模型是对的」与「模型被告知自己错了」之间，隔着四级台阶。</figcaption>
+  </figure>
+
+  <p>Unified diff 看起来是显而易见的选择——它是每个模型在训练数据里见过上百万遍的格式——而它带着一个很具体的危险，Aider 的实现正是围绕这个危险搭的：带行号的 hunk 头。这份实现的规避方式是干脆不用它们。hunk 按内容匹配；唯一会解析的头部是可选的 <code>---</code> 与 <code>+++</code> 文件行，并会把 <code>a/</code> 和 <code>b/</code> 前缀剥掉。如果你要写自己的应用器，第一个该抄的就是这个决定。一个被要求产出正确行号的模型，会自信地产出错误的行号；而行号恰恰是一份 diff 里唯一无法与它自带的文件内容相互校验的部分。</p>
+
+  <p>这个格式有意思的地方，在于应用器在认输之前做的那一切。hunk 会被归一化——只含空白的行缩成它的换行符，然后整个 hunk 经由 <code>difflib</code> 重新生成一遍。空 hunk 与完全重复的 hunk 会被丢掉。如果 before 文本去掉空白后不足十个字符、而且在文件里出现不止一次，应用器会拒绝而不是去猜。接着，如果直接应用仍然失败，它会落到一次带一串预处理器的「弹性查找替换」；而如果<em>那个</em>也失败，它会把 hunk 拆成若干段，各自用更少的周边上下文重试。</p>
+
+  <p>这道阶梯上的每一级，都是应用成功率上的真实工程胜利，也都是可观测性上的真实损失。一个到第四级才应用成功的 hunk，是一个模型部分写错了的 hunk，而你的日志里没有任何东西能把它和一个干净应用的 hunk 区分开。当阶梯上更松的那几级仍然找到了正确位置时，这没问题——而这也正是一处「看起来合理、位置却错了」的编辑落进文件、同时你的看板显示「应用干净」的方式。如果你在规模化地用这个格式，就去记录是哪一级成功的。这是一处两行的改动，而它会把一个隐形的质量信号变成一个可见的。</p>
+
+  <p>当阶梯真的走到头时，错误和 SEARCH/REPLACE 那些一样具体，而且它区分了两种要紧的失败模式：<code>UnifiedDiffNoMatch: hunk failed to apply!</code> 对应「这几行不在文件里」，并附上一句很尖锐的指令——不要跳过空行、注释或 docstring；以及 <code>UnifiedDiffNotUnique: hunk failed to apply!</code> 对应「文件里有这几行的多份副本」，它要的是更多上下文，而不是另一处编辑。这是对模型提出的两种不同请求，把它们混为一谈会白白浪费一轮。</p>
+</section>
+
+<section>
+  <h2>apply_patch——宽容的那个</h2>
+
+  <p><code>apply_patch</code> 信封，从 OpenAI 的 Codex 一脉为人熟知、在 Aider 里以 <code>edit_format = "patch"</code> 实现，把编辑裹在哨兵和逐文件动作头里：</p>
+
+  <pre><code>*** Begin Patch
+*** Update File: src/api/handlers.py
+@@ def fetch_invoice(invoice_id):
+     resp = client.get(f"/invoices/{invoice_id}")
+-    if resp.status_code == 200:
++    if resp.ok:
+         return resp.json()
+*** End Patch</code></pre>
+
+  <p>这套词汇是好的：<code>*** Update File:</code>、<code>*** Move to:</code>、<code>*** Delete File:</code>、<code>*** Add File:</code>，再加上 <code>@@</code> 行作为可选的作用域标记、在原文件里当作一行作用域来匹配。把一次重命名表达成一个头部、而不是「删除加新增」，相比 diff 是一项实打实的改进；而显式的 <code>*** End of File</code> 标记，解决了 unified diff 处理得很糟的「追加到文件末尾」那种情形。</p>
+
+  <p>问题在于这套结构里究竟有多少是真的被强制的。读一下解析器：如果开始哨兵缺失、但内容里含有 patch 头，它会就「哨兵缺失」发出警告、然后照样解析下去。结束标记的检查被注释掉了，所以一份被截断的补丁是被容忍的。重复的删除会带一条警告被跳过。删除一个不存在的文件会记下 <code>DELETE Warning: File not found, skipping:</code> 然后继续。完全不像补丁的内容会产出 <code>Response does not appear to be in patch format.</code> 并返回零条编辑——不是错误，就是什么都没有。</p>
+
+  <p>把这些和真正会抛错的那些放在一起，形状就清楚了。解析与应用失败是会抛的——<code>Could not find patch context</code>、<code>Mismatch applying patch near line</code>、<code>ADD Error: File already exists</code>——但整整一类格式畸形被降级成了一行日志。而你最需要看见的那个故障，恰恰是「被截断的补丁」，因为一个在补丁中途耗尽输出 token 的模型产出的正是它；宽容解析意味着前半段被应用了、后半段则静默地不存在。文件此刻处在一个你和模型都没要求过的状态里，而这一轮报告的是成功。</p>
+
+  <p>这一切并不是抽象意义上的草率；宽容是一项刻意的交换，它在一个「仪式很多、很容易写错」的格式上抬高了应用成功率。但如果你要采用这个信封，请把结束标记的检查重新打开、把「返回了零条编辑」提升成一个响亮的状况，并检查你的 <code>max_tokens</code> 余量——因为截断正是这个格式藏得最好的那个故障。</p>
+</section>
+
+<section>
+  <h2>str_replace——应用器由你来写的那个</h2>
+
+  <p>Anthropic 的文本编辑器工具是这四个里的异类：它不是模型往消息里吐的一种文本格式，而是一个带 JSON schema 的工具；当前版本是 <code>text_editor_20250728</code>，带 <code>view</code>、<code>str_replace</code>、<code>create</code> 与 <code>insert</code> 四个命令。没有解析可以搞错，没有围栏，没有哨兵，没有行号。模型发的是 <code>path</code>、<code>old_str</code> 和 <code>new_str</code>，而 schema 就是契约。</p>
+
+  <p>然后契约就到头了，因为 Anthropic 交付的是 schema，不是应用器。这个工具跑在你的环境里，所以是<em>你</em>去读文件、<em>你</em>去判断 <code>old_str</code> 有没有匹配上、<em>你</em>去写模型读回去的那个字符串。文档对此说得很明白——它自己的指引就是要确保替换恰好匹配一处；而它推荐的那些错误消息，是给你去返回的建议，不是 API 提供的行为：</p>
+
+  <pre><code>Error: Found 3 matches for replacement text. Please provide more context to make a unique match.
+Error: No match found for replacement. Please check your text and try again.</code></pre>
+
+  <p>陷阱在这里，而且这是这篇文章里最锋利的一个事实。参考实现会先数匹配数、再分三路走：零个、多于一个、恰好一个。把这次计数省掉——写下任何工程师都会写的那一行——语言就会干出错事，而且各干各的：</p>
+
+  <pre><code># Python: replaces EVERY occurrence. A three-line edit silently rewrites
+# all 14 call sites that shared the snippet. No error, tool reports success.
+content = content.replace(old_str, new_str)
+
+// JavaScript: replaces only the FIRST occurrence, silently picking whichever
+// one appears earliest in the file. No error, tool reports success.
+content = content.replace(oldStr, newStr);</code></pre>
+
+  <p>两种都是错的，而且都不抛错。一个改多了，一个改少了，而两种情况下模型都被告知编辑成功了——于是它继续在一个自己没见过的文件状态上往下盖。这是这四种格式里风险最高的一种配置，而它同时也是进门时看起来最干净的那一种：这一组里最严格的匹配规则，配上最弱的「有人真的在检查」的保证。如果你是在这个工具上搭的，第一件该去看的事，就是你的处理函数到底有没有在替换之前先数一遍。</p>
+
+  <p>这个格式真正的优势，在你把那次计数写好之后才显现：唯一性失败是一个<em>不同而且更好</em>的信号，比「没匹配上」更好。「找到 3 处匹配」告诉模型一件关于这个文件的、真实而且可据以行动的事——这段代码是重复的——而基于 diff 的格式只能通过它的 <code>NotUnique</code> 分支才把这个信息露出来。格式是好的。缺口在于它的正确性住在你的代码里，而这个缺口的一般形态就是<a href="/zh/concepts/tool-design-for-agents">为智能体设计工具</a>：一个错误消息由你撰写的工具，就是一个错误消息没人评审过的工具。</p>
+</section>
+
+<section>
+  <h2>什么时候该选哪一个</h2>
+
+  <p>老实说，这些格式之间的应用成功率差异，比「一个会把故障暴露出来的 harness」和「一个会把故障吞掉的 harness」之间的差异要小。请按后者来选。</p>
+
+  <table>
+    <thead>
+      <tr><th>情形</th><th>选</th><th>因为</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>你在度量编辑质量，或者在搭评测</td>
+        <td><code>SEARCH/REPLACE</code></td>
+        <td>每一次未命中都是一个有名字的异常。它是唯一一个「应用成功率」真的是你以为的那个意思的格式。</td>
+      </tr>
+      <tr>
+        <td>大型多 hunk 重构，重试很贵</td>
+        <td><code>udiff</code></td>
+        <td>回退阶梯买到的是实打实的应用成功率——但要记录是哪一级成功的，否则你会丢掉那个信号。</td>
+      </tr>
+      <tr>
+        <td>重命名、删除和新建文件很常见</td>
+        <td><code>apply_patch</code></td>
+        <td>文件动作是一等的头部。上线前先把结束标记的检查打开。</td>
+      </tr>
+      <tr>
+        <td>你掌控执行环境，想要一个工具而不是一个解析器</td>
+        <td><code>str_replace</code></td>
+        <td>没有格式可以写坏，而且唯一性失败是更好的信号——前提是你数了匹配数。</td>
+      </tr>
+      <tr>
+        <td>你是在为一个以后会换掉的模型做选择</td>
+        <td><code>SEARCH/REPLACE</code> 或 <code>str_replace</code></td>
+        <td>精确匹配的格式在每个模型上都以同样的方式失败。模糊的应用器会把模型特有的漂移藏起来。</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>有一条贯穿全局的规则：无论你选哪种格式，都请把失败路径做成循环里一等的组成部分，而不是某人后来加上去的一个异常处理块。一次被清清楚楚、只说一遍、并附上真实文件内容告诉模型的失败编辑，是便宜的。一次没有被告知模型的失败编辑，是一次<a href="/zh/concepts/failure-concealment">被掩盖的失败</a>，而它会让你付出这个会话剩下的全部。</p>
+</section>
+
+<section class="faq">
+  <h2>常见问题</h2>
+
+  <h3>这些格式里有哪一个在准确率上可测量地更强吗？</h3>
+  <p>比较编辑格式的基准是存在的，而且它们随每次模型发布而变动，这恰恰就是问题所在——在某一代模型上测出来的格式排名，不会迁移到下一代，因为变的是模型对那种格式的熟练度，而不是格式本身。这篇文章里的那些结构性性质不会动：谁抛错、谁警告、以及错误由谁来写，这些是关于应用器的事实，不是关于模型的。</p>
+
+  <h3>为什么不干脆让模型重写整个文件？</h3>
+  <p>整文件重写拥有所有格式里最高的应用成功率，因为根本没有东西需要匹配。它的代价是每次编辑都要付与文件大小成正比的输出 token、毁掉任何「能拿去评审的有意义 diff」的可能，并把每一次编辑都变成一次丢掉无关函数的机会。Aider 保留了一个整文件 coder，正是为了那些这笔交换确实划算的情形——小文件、弱模型——而它是一个兜底，不是默认。</p>
+
+  <h3>应用器应该自动重试，还是把失败交还给模型？</h3>
+  <p>交还给模型，并附上文件内容。对同一处编辑做自动重试，是唯一一件保证不会成功的事，因为文件没有任何变化。Aider 那条消息把这件事做对了：它告诉模型哪些块已经应用了、并指示它不要重发——而这恰恰是模型若无人提醒就会搞错的那处纠正。</p>
+
+  <h3>提示词缓存会改变这笔算账吗？</h3>
+  <p>它改变的是成本那一侧，不是正确性那一侧。需要更多周边上下文的格式，每次编辑的输入 token 更贵，而一份被缓存的文件前缀会吸收掉其中大部分——所以一个上下文吃重的格式，它在应用成功率上的优势变便宜了，而它在可观测性上的劣势原地未动。前缀算术见<a href="/zh/concepts/prompt-caching">提示词缓存</a>。</p>
+
+  <h3>对一个已有的 harness，价值最高的那一处改动是什么？</h3>
+  <p>去数你的静默成功。逐次编辑地记录：它是在严格路径上应用成功的，还是在某个回退上；以及有没有跑过唯一性检查。大多数团队会发现，自己那些「成功」的编辑里，有相当一部分是经由一项他们并不知道自己打开了的宽容落地的。</p>
+</section>
+
+<section>
+  <h2>延伸阅读</h2>
+  <h3>本站：</h3>
+  <ul>
+    <li><a href="/zh/playbooks/coding-and-computer-use-agents/patch-generation-and-tests">补丁生成与测试</a>——这些格式所在的那个循环。</li>
+    <li><a href="/zh/concepts/tool-design-for-agents">为智能体设计工具</a>——为什么错误消息是工具的一部分。</li>
+    <li><a href="/zh/deep-dives/tool-capability-design/tool-error-messages">工具错误消息</a>——一条好的失败字符串里究竟该有什么。</li>
+    <li><a href="/zh/concepts/failure-concealment">失败掩盖</a>——「报告成功的编辑」的一般形态。</li>
+    <li><a href="/zh/deep-dives/architectures-and-patterns/tool-error-recovery">工具错误恢复</a>——怎样把失败交还回去，好让下一轮更便宜。</li>
+  </ul>
+  <h3>来源：</h3>
+  <ul>
+    <li><a href="https://github.com/Aider-AI/aider/blob/main/aider/coders/editblock_coder.py">aider/coders/editblock_coder.py</a>——SEARCH/REPLACE 应用器及其失败消息。</li>
+    <li><a href="https://github.com/Aider-AI/aider/blob/main/aider/coders/udiff_coder.py">aider/coders/udiff_coder.py</a>——unified-diff 的回退阶梯。</li>
+    <li><a href="https://github.com/Aider-AI/aider/blob/main/aider/coders/patch_coder.py">aider/coders/patch_coder.py</a>——<code>apply_patch</code> 信封解析器。</li>
+    <li><a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool">Anthropic 文本编辑器工具</a>——<code>str_replace</code>，以及它建议你返回的那些错误字符串。</li>
+  </ul>
+</section>

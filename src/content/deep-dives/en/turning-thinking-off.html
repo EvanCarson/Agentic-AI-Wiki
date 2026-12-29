@@ -1,0 +1,96 @@
+<section class="phase">
+  <div class="phase-num">N16</div>
+  <div class="week">Deep Dive &middot; Reasoning &amp; Test-Time Compute</div>
+  <h2>Turning thinking off is a model commitment, not a speed dial.</h2>
+  <p class="goal">The request that shaved 400ms off your classifier is the request that will 400 on your next model upgrade, because <code class="inline">thinking.type</code> is not a performance setting — it is a declaration that you will only ever call models which accept the value you picked, and as of December 2026 the newest model in every Claude line accepts neither value. Lower the effort instead: it buys most of the same latency, and it is the only form of "think less" that survives a migration.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>There are two values and they are not two points on a scale.</h3>
+
+    <p>Every current reasoning API has converged on an effort dial rather than a token budget — the shift documented in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/adaptive-thinking-and-effort-budgets">adaptive thinking and effort budgets</a>. Underneath the dial sits a separate, much blunter switch: whether the model reasons at all. On the Claude API that switch is <code class="inline">thinking.type</code>, and it takes one of two off-values depending on the model.</p>
+
+    <ul>
+      <li><strong><code class="inline">"disabled"</code></strong> — Claude does not think at any point in the turn. The response contains only text and tool-use blocks. There are no thinking blocks to hand back, which also means none of the signature machinery in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/carrying-reasoning-across-tool-calls">carrying reasoning across tool calls</a> applies.</li>
+      <li><strong><code class="inline">"between_tools"</code></strong> — Claude does not think <em>up front</em>. It starts its answer or its first tool call immediately, but the model's own progress updates still arrive as thinking blocks, so the response shape is not the same as <code class="inline">"disabled"</code>. On a request with no tools at all, it returns only text.</li>
+    </ul>
+
+    <p>The naming invites you to read these as "off" and "mostly off". They are not. A model accepts one of the two values, or neither, and <code class="inline">thinking</code> then takes no other field. As of December 2026 the Claude API's own documented split is: Claude Haiku 5.5 and Claude Opus 5 accept <code class="inline">"disabled"</code>; Claude Sonnet 5.5 accepts <code class="inline">"between_tools"</code>. Not one current model accepts both. So the value in your request is not a dial position you chose — it is the one your model happens to take, and swapping the model usually means swapping the value.</p>
+
+    <div class="callout">
+      <p>If what you actually want is for users not to <em>see</em> the reasoning, this is the wrong control entirely. Set the thinking block's <code class="inline">display</code> to <code class="inline">"omitted"</code> and leave the model thinking. Hiding output and skipping computation are different asks, and only one of them costs you accuracy.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The newest model in every line accepts neither value.</h3>
+
+    <p>This is the part that turns a tuning choice into a migration blocker. Claude Fable 5.2, Claude Opus 5.6 and Claude Sonnet 5.6 are documented as <em>adaptive (always on)</em>: the model decides how much to think, steered by effort, and there is no off-value to send. Claude Sonnet 5.6's own migration guide tells teams coming from thinking-off to start at <code class="inline">low</code> effort, which is the vendor saying out loud that the replacement for the flag is the dial.</p>
+
+    <p>Read the two facts together and the shape of the trap is clear. Thinking-off is available on the generation you are on and absent from the generation you are moving to. Code written against it does not degrade on the newer model; it returns a 400. And because the flag usually lives in one shared request builder, the failure is not scoped to the latency-sensitive step you added it for — it is scoped to every call that builder makes.</p>
+
+<pre class="standalone"><span class="c-cm"># The shape that breaks. One shared builder, one flag, every call.</span>
+<span class="c-kw">def</span> <span class="c-fn">build</span>(model, messages, tools=None):
+    req = {<span class="c-st">"model"</span>: model, <span class="c-st">"max_tokens"</span>: 4096, <span class="c-st">"messages"</span>: messages}
+    <span class="c-kw">if</span> FAST_PATH:
+        req[<span class="c-st">"thinking"</span>] = {<span class="c-st">"type"</span>: <span class="c-st">"disabled"</span>}   <span class="c-cm"># fine on haiku-5-5</span>
+    <span class="c-kw">return</span> req
+
+build(<span class="c-st">"claude-haiku-5-5"</span>, msgs)    <span class="c-out"># 200</span>
+build(<span class="c-st">"claude-sonnet-5-5"</span>, msgs)   <span class="c-err"># 400 — this model takes "between_tools"</span>
+build(<span class="c-st">"claude-sonnet-5-6"</span>, msgs)   <span class="c-err"># 400 — this model takes neither</span>
+
+<span class="c-cm"># The shape that does not. One dial, every model.</span>
+req[<span class="c-st">"effort"</span>] = <span class="c-st">"low"</span>                 <span class="c-out"># 200 on all three</span></pre>
+
+    <p>The general version of this is the point of <a class="xref" href="/concepts/prompt-portability">prompt portability</a>: a parameter that only some models accept is a parameter that pins you to those models. Thinking-off is the sharpest current example, because it is also the parameter most likely to have been added by someone optimising a single endpoint who never looked at the model matrix.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3><code class="inline">supported: true</code> does not mean "can turn thinking off".</h3>
+
+    <p>The right way to check a model before you send is the Models API, which reports <code class="inline">capabilities.thinking.types.disabled.supported</code> and <code class="inline">capabilities.thinking.types.between_tools.supported</code>. A value whose <code class="inline">supported</code> is <code class="inline">false</code> returns a 400. So far so mechanical — and then the semantics bite.</p>
+
+    <p>The field answers "does this model accept this value", not "can this model stop thinking". The documented consequence is that <code class="inline">disabled.supported</code> reads <code class="inline">true</code> on a model that does not support thinking in the first place. There is nothing to turn off, so the value is accepted, so the flag reads <code class="inline">true</code>. A capability probe written as <code class="inline">if caps.thinking.types.disabled.supported: go_fast()</code> will therefore light up on exactly the models where "go fast" means nothing.</p>
+
+    <p>The inverse case is just as counter-intuitive, and the docs spell it out with a named model: on Claude Sonnet 5.5, <code class="inline">between_tools.supported</code> is <code class="inline">true</code> while <code class="inline">disabled.supported</code> is <code class="inline">false</code>. A model that can skip its up-front reasoning reports <code class="inline">false</code> for the field called <em>disabled</em>. If you treat these two booleans as a single "can I turn thinking off" bit by OR-ing them, you will get the right answer on Sonnet 5.5 and the wrong one on a non-thinking model.</p>
+
+    <p>And a <code class="inline">true</code> is not a guarantee either way: the API can still reject the request for another reason, and the documented one is effort. Several models accept an off-value only at <code class="inline">high</code> effort or lower, and on those models effort cannot change partway through a conversation. So the real precondition is a conjunction — this model, this value, this effort level, this point in the conversation — and only the first two are in the capability object.</p>
+
+    <div class="callout warn">
+      <p>Probe both fields separately, and treat the answer as "accepts this exact value", never as "thinks less". The one-line check most teams write — a single boolean for "fast mode available" — is wrong in both directions at once.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Inside a tool loop the flag stops being free.</h3>
+
+    <p>The latency case for thinking-off is made on a single short request, and that is the only place it holds cleanly. An agent loop changes three things about the arithmetic.</p>
+
+    <p><strong>Flipping it mid-conversation invalidates the cache.</strong> The guidance is to change <code class="inline">thinking.type</code> between turns and never during a tool loop, and the reason is that a change makes cached messages miss. On a loop that re-sends a growing transcript every step, a cache miss is not a rounding error — a cached read runs at a small fraction of the base input price, so a miss is the difference between paying the cache rate and paying full freight on everything before the cut. That is the same prefix arithmetic as <a class="xref" href="/concepts/prompt-caching">prompt caching</a> and the same routing problem as <a class="xref" href="/concepts/cache-affinity">cache affinity</a>, and a dynamic "turn thinking off when the step looks easy" policy walks into it on every transition.</p>
+
+    <p><strong>The reasoning you stopped generating is still on the bill.</strong> Thinking blocks kept from earlier turns are billed as input even after you switch thinking off. The saving is on the tokens you do not generate from this turn forward, not on the trace you are still carrying; the accounting is laid out in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/reasoning-token-accounting">reasoning token accounting</a>. Switching off halfway through a twenty-step run therefore saves less than the rate card suggests, while costing the full cache miss immediately.</p>
+
+    <p><strong>It conflicts with two features agents actually use.</strong> With thinking off, the thinking-block clearing in context editing returns a 400, and so does the <code class="inline">block_binding</code> field of preserved thinking. Those are not exotic settings: clearing old thinking is a standard move for long runs, next to <a class="xref" href="/deep-dives/memory-and-context/context-compaction">context compaction</a>, and <code class="inline">block_binding</code> is how a harness chooses what happens when history no longer matches what the model reasoned over. Choosing thinking-off quietly forecloses both.</p>
+
+    <p>There is also a correctness cost specific to tool use, and it is the one that shows up as a bug report rather than a bill. With no reasoning, Claude can skip a tool call it needed, or emit a tool call as plain text instead of a <code class="inline">tool_use</code> block. A harness that parses only structured blocks sees the second failure as an empty turn — the model did respond, and your loop cannot tell. That is the failure class <a class="xref" href="/concepts/execution-by-parsing">execution by parsing</a> warns about, arriving from the opposite direction.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Low effort is the portable version, and it is cheaper than it looks.</h3>
+
+    <p>The replacement is not a workaround; it is what the vendor documentation recommends first. Lowering effort gets you faster and cheaper responses while leaving the model able to spend real reasoning on the rare hard request in the batch — the compute-optimal behaviour argued for in <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/when-reasoning-helps">when reasoning helps</a> and <a class="xref" href="/deep-dives/reasoning-and-test-time-compute/budget-awareness-not-budget-size">budget awareness, not budget size</a>. Thinking-off removes that ability by construction: it is a uniform ceiling of zero, and a uniform ceiling is the thing effort levels were introduced to replace.</p>
+
+    <p>Work the comparison on a real-shaped workload. Take a ticket classifier at ten thousand requests a day where ninety-five percent are unambiguous and five percent are genuinely confusing. At <code class="inline">low</code> effort the model spends almost nothing on the easy majority and still reasons on the hard tail, so your error rate on that tail stays where your evals put it. With thinking off, the easy requests get marginally faster and the hard tail gets answered by a single forward pass. You are trading five hundred daily decisions for a few hundred milliseconds on the other nine thousand five hundred. Whether that is a good trade is an eval question, and it is one almost nobody runs before setting the flag — which is the actual reason the documented advice is to measure that a short task is still too slow at <code class="inline">low</code> effort <em>before</em> reaching for the switch.</p>
+
+    <p>Two cases survive that test. The first is the one the docs name: you have measured, at <code class="inline">low</code> effort, that the task is still too slow. The second is maintenance — you are running code built and tuned with no thinking and you need it to keep behaving identically until you can re-test it. Both are legitimate, and both are narrower than "we set it to make the endpoint fast". Note also that the switch does not exist on managed runtimes at all: Claude Managed Agents always thinks, and effort is the only control, which is worth knowing before you build a flag you cannot carry into <a class="xref" href="/concepts/managed-agent-runtimes">a managed agent runtime</a>.</p>
+
+    <div class="callout tip">
+      <p>Grep your codebase for <code class="inline">thinking</code> today and look at what sits next to each hit. If the value is hard-coded, replace it with <code class="inline">effort: "low"</code> and run your evals — on most workloads the latency difference will not clear your noise floor, and you will have removed a model pin you did not know you had. If a hit genuinely survives that test, confine it to the one request that needs it, record the measurement that justified it next to the code, and add the model matrix to whatever checklist governs your <a class="xref" href="/operations/agentops/model-deprecation-and-migration">model migrations</a> — because this is a parameter that fails closed on the day you upgrade.</p>
+    </div>
+  </div>
+</section>
