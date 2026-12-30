@@ -1,0 +1,81 @@
+<section class="phase">
+  <div class="phase-num">F23</div>
+  <div class="week">概念 · AI 基础</div>
+  <h2>连续批处理：你的延迟其实住在调度器里。</h2>
+  <p class="goal">一块利用率 98% 的 GPU，照样可以是你的智能体慢的原因——因为同时决定吞吐与尾部延迟的那个数字，是调度器里的一条准入上限，而不是任何硬件参数。连续批处理让推理服务器在每一个解码步都能放新请求进来，而不必等整批跑完：它买来了巨大的吞吐，代价记在单请求延迟上，并且让智能体流量成为它最难伺候的那种形状。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>静态批处理把整批浪费在最慢的那一个身上。</h3>
+
+    <p>在一块 GPU 上服务多个请求，最朴素的做法是：攒够 <em>n</em> 个一起跑，等最后一个跑完再一起返回。对分类器来说这没问题，因为每条输入都只是一次前向。但对生成模型来说，这几乎是最糟的安排，因为<a class="xref" href="/zh/concepts/prefill-and-decode">解码</a>是一个循环，循环多长由模型在运行时逐请求决定。</p>
+
+    <p>把八个请求攒成一批，其中一个要生成 2000 个 token，另外七个在 40 个 token 处就停了。在静态批处理下，这七个已经完成的序列仍然占着座位——连同它们的 <a class="xref" href="/zh/concepts/prefill-and-decode">KV 缓存</a>——陪跑剩下的 1960 步，产出的是填充。GPU 很忙。而这些活儿里几乎没有一点被交付出去。</p>
+
+    <div class="callout">
+      <p>这正是利用率对推理服务器而言如此糟糕的健康信号的原因。一块把静态批跑到最长那一员的 GPU，既是满载的，又在唯一重要的意义上基本是闲着的——交付给某个真的在等它的人的 token 数。请测量每秒完成的请求数和延迟分布；永远不要测量「忙碌占比」。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>连续批处理按迭代调度，而不是按批调度。</h3>
+
+    <p>连续批处理——也叫迭代级批处理或 in-flight batching，作为一种服务技术由 2022 年的 Orca 论文引入——把调度决策挪进了解码循环内部。每一步服务器问的是另一个问题：<em>此刻哪些序列还活着？</em>吐出停止符的序列立刻离开批次，而三毫秒前才到达的请求，下一步就能坐上空出来的座位。</p>
+
+    <p>模型本身什么都没变。变的是批次从一届「同期生」变成了一个滚动的人口，于是批次保持满员，却没有谁在等掉队的人。在长度混杂的流量上，这通常比静态批处理多出好几倍的吞吐——白得的，同一张卡、同一份权重。</p>
+
+    <p>有两条上限在管着这个人口，而在 vLLM 里它们有直接的名字：</p>
+
+    <ul>
+      <li><code class="inline">max_num_seqs</code> —— 一次迭代里最多可以驻留多少条序列。它约束并发，因而也约束 KV 缓存内存。vLLM 自己的调度器配置文档把默认值记为 128，并提醒「这里的默认值主要是为了测试时方便」，这是一种异常坦诚的说法，意思是<em>这个值本来就指望你自己设</em>。</li>
+      <li><code class="inline">max_num_batched_tokens</code> —— 一次迭代里最多可以处理多少 token，v0.33 的配置参考里记的默认值是 2048。它约束每步的计算量，同时也是分块预填充（chunked prefill）切分长提示时所对的那份预算。</li>
+    </ul>
+
+    <p>第二条之所以存在，是因为预填充和解码在抢资源。一条 30000 token 的提示中途到达，是一个很大的计算任务；整块放进来，就会把已经在解码的每一条序列都卡住。分块预填充把它切成能塞进每步剩余 token 预算的小块，于是保护了其他所有人的逐 token 延迟，代价是新来者的首 token 更慢。这笔交易是智能体服务栈里后果最重的一个默认值，而几乎没有人是有意识地去设它的。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>算一遍：为什么吞吐和延迟朝相反方向走。</h3>
+
+    <p>来算个具体的。假设你的引擎在某个批大小下每 50 毫秒完成一个解码步，而一个典型的智能体步骤生成 300 个输出 token。那么一个请求一旦拿到座位，解码就要花 15 秒，<em>无论批有多大</em>——批处理是在同一步里推进所有驻留序列的，所以座位就是座位。</p>
+
+<pre class="standalone"><span class="c-cm"># Steady state, one replica.</span>
+seat_time   = <span class="c-st">300</span> tokens / (<span class="c-st">1</span> step / <span class="c-st">50</span> ms) = <span class="c-st">15</span> s
+throughput  = max_num_seqs / seat_time
+            = <span class="c-st">128</span> / <span class="c-st">15</span> s  = <span class="c-st">8.5</span> completed requests / s
+
+<span class="c-cm"># 200 requests arrive at once. 128 get a seat; 72 queue.</span>
+<span class="c-cm"># The unlucky ones wait for a seat BEFORE their own 15 s starts.</span>
+p50_latency = <span class="c-st">15</span> s
+p99_latency = <span class="c-st">15</span> s (queue) + <span class="c-st">15</span> s (own decode) = <span class="c-st">30</span> s
+
+<span class="c-cm"># Raising the cap to 256 does NOT halve the wait. Step time grows</span>
+<span class="c-cm"># with the batch, so seat_time rises too — and KV memory may not fit.</span></pre>
+
+    <p>最后那条注释正是大家弄错的地方。调高 <code class="inline">max_num_seqs</code> 是把排队延迟换成了服务延迟：更多请求被放进来，每一个都跑得更慢，于是中位数变差、尾部变好。调低则反过来。没有哪个设置能让两者同时变好，而且无论 GPU 利用率是多少，它都不会告诉你你正处在曲线的哪一侧——只有延迟分布会，这也正是<a class="xref" href="/zh/operations/evaluation-and-observability/measuring-agent-latency">测量智能体延迟</a>坚持要看分位数而不是平均值的原因。</p>
+
+    <p>也请留意这组算式对硬件说了什么。如果 72 个请求在排队是因为座位上限只有 128，那加一块 GPU 是有用的。如果它们排队是因为每个座位被一个话多的模型占满了 15 秒，那加一块 GPU 买到的恰好是同样慢的另一批，而把输出变短本来是免费的。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>智能体流量是最别扭的那一类。</h3>
+
+    <p>连续批处理是为聊天设计的：一个请求、一段长生成、一个座位占一次。智能体的一轮完全不是这样。它是一串被工具调用隔开的短生成，每一段都要重新进队列，每一段带的提示又跟上一段几乎一模一样。</p>
+
+    <ul>
+      <li><strong>准入费你要反复付。</strong>一个十步的<a class="xref" href="/zh/concepts/the-agent-loop">智能体循环</a>要排十次队。如果队列在 p95 上要 2 秒，用户感受到的就是 20 秒纯等待，而任何「token 生成速度」类指标都永远照不出它。</li>
+      <li><strong>输出越短，座位上限咬得越紧。</strong>智能体步骤常常只吐出一个 60 token 的工具调用。座位周转很快，这是好事，但此时每一步都由预填充主导——于是你真正撞上的上限是 <code class="inline">max_num_batched_tokens</code>，不是 <code class="inline">max_num_seqs</code>。</li>
+      <li><strong>提示几乎全是重复。</strong>系统指令、工具 schema 和到目前为止的对话记录每一步都要重发。没有前缀缓存，服务器就把它们重新预填充十遍；有了前缀缓存，收益大到让<a class="xref" href="/zh/concepts/cache-affinity">缓存亲和性</a>——把一个会话的各步路由回持有其 KV 块的那个副本——比批处理参数本身更是一根大杠杆。内存那一侧见 <a class="xref" href="/zh/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">智能体循环的 KV 缓存预算</a>。</li>
+      <li><strong>抢占不是免费的。</strong>KV 内存吃紧时，调度器会驱逐一条驻留序列、稍后再重算。在智能体流量下，这一脚往往正好踢在你最在意的那个长任务上。<a class="xref" href="/zh/operations/agentops/batching-and-preemption">批处理与抢占</a>讲了它在运维上的形状。</li>
+    </ul>
+
+    <p>这一切对托管端点并不以同样方式成立：用<a class="xref" href="/zh/concepts/inference-providers">推理提供方</a>时，调度器是人家的，座位上限是跟陌生人共享的，你保留的杠杆只剩提示长度、输出长度和<a class="xref" href="/zh/concepts/prompt-caching">提示词缓存</a>。在你断定「自建一定更慢」之前，这一点值得先知道——在突发性的智能体流量上，自建常常并不更慢，因为你可以按自己的形状去调那条准入上限，而不是继承一条为所有人调好的。</p>
+
+    <div class="callout tip">
+      <p>在你动任何别的东西之前，先做一个实验。固定住你真实的提示长度与输出长度，在固定到达率下把 <code class="inline">max_num_seqs</code> 大致扫过 16、64、128、256，然后把「每秒完成请求数」对「p95 延迟」画出来。你会得到一条有拐点的曲线，你的工作负载落在它的某一侧，而当你的输出长度变了，拐点也会跟着挪。这一张图能了结的争论——加一块 GPU、换个模型、砍提示——比任何别人跑出来的基准都多，因为每一个公布出来的吞吐数字，测的都是一份不属于你的请求组合。</p>
+    </div>
+  </div>
+</section>
