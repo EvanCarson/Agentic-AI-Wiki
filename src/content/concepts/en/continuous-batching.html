@@ -1,0 +1,81 @@
+<section class="phase">
+  <div class="phase-num">F23</div>
+  <div class="week">Concepts · AI Foundations</div>
+  <h2>Continuous batching: the scheduler your latency actually lives in.</h2>
+  <p class="goal">A GPU at 98% utilisation can still be the reason your agent is slow, because the number that decides both your throughput and your tail latency is an admission limit in a scheduler, not a hardware spec. Continuous batching lets an inference server start a new request at every decode step instead of waiting for a batch to finish — which buys enormous throughput, charges for it in per-request latency, and makes agent traffic the hardest shape it has to serve.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Static batching wastes the batch on its slowest member.</h3>
+
+    <p>The naive way to serve many requests on one GPU is to collect <em>n</em> of them, run them together, and return all <em>n</em> when the last one finishes. That works for a classifier, where every input takes one pass. It is close to the worst possible arrangement for a generative model, because <a class="xref" href="/concepts/prefill-and-decode">decode</a> is a loop whose length is decided per request, at runtime, by the model.</p>
+
+    <p>Batch eight requests and let one of them generate 2,000 tokens while the other seven stop at 40. Under static batching, seven finished sequences keep their seats — and their <a class="xref" href="/concepts/prefill-and-decode">KV cache</a> — for the remaining 1,960 steps, producing padding. The GPU is busy. Almost none of that work ships.</p>
+
+    <div class="callout">
+      <p>This is why utilisation is such a poor health signal for an inference server. A GPU running a static batch to its longest member is fully utilised and mostly idle in the only sense that matters — tokens delivered to someone who asked for them. Measure completed requests per second and the latency distribution; never the busy fraction.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Continuous batching schedules per iteration, not per batch.</h3>
+
+    <p>Continuous batching — also called iteration-level or in-flight batching, and introduced as a serving technique by the Orca paper in 2022 — moves the scheduling decision inside the decode loop. At every step the server asks a different question: <em>which sequences are alive right now?</em> A sequence that emitted its stop token leaves the batch immediately, and a request that arrived three milliseconds ago takes the vacated seat on the very next step.</p>
+
+    <p>Nothing about the model changes. What changes is that the batch becomes a rolling population rather than a cohort, so the batch stays full without anybody waiting for the stragglers. On mixed-length traffic this is usually worth several times the throughput of static batching, for free, from the same weights on the same card.</p>
+
+    <p>Two limits govern the population, and in vLLM they are named directly:</p>
+
+    <ul>
+      <li><code class="inline">max_num_seqs</code> — how many sequences may be resident in one iteration. This bounds concurrency, and therefore bounds KV-cache memory. vLLM's own scheduler configuration documents a default of 128 and warns that "the default value here is mainly for convenience when testing", which is an unusually honest way of saying <em>you are expected to set this</em>.</li>
+      <li><code class="inline">max_num_batched_tokens</code> — how many tokens may be processed in one iteration, documented with a default of 2048 in the v0.33 configuration reference. This bounds per-step compute, and it is also the budget that chunked prefill splits a long prompt against.</li>
+    </ul>
+
+    <p>The second one exists because prefill and decode compete. A 30,000-token prompt arriving mid-stream is a large compute job that, admitted whole, stalls every sequence already decoding. Chunked prefill cuts it into pieces that fit the leftover token budget each step, which protects the inter-token latency of everyone else at the cost of a slower first token for the new arrival. That trade is the single most consequential default in an agent serving stack, and almost nobody sets it on purpose.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>The arithmetic: why throughput and latency move in opposite directions.</h3>
+
+    <p>Work a concrete case. Suppose your engine, at a given batch size, completes a decode step every 50 ms, and a typical agent step generates 300 output tokens. Then a request takes 15 s of decode once it holds a seat, <em>whatever the batch size is</em> — batching advances all resident sequences in the same step, so a seat is a seat.</p>
+
+<pre class="standalone"><span class="c-cm"># Steady state, one replica.</span>
+seat_time   = <span class="c-st">300</span> tokens / (<span class="c-st">1</span> step / <span class="c-st">50</span> ms) = <span class="c-st">15</span> s
+throughput  = max_num_seqs / seat_time
+            = <span class="c-st">128</span> / <span class="c-st">15</span> s  = <span class="c-st">8.5</span> completed requests / s
+
+<span class="c-cm"># 200 requests arrive at once. 128 get a seat; 72 queue.</span>
+<span class="c-cm"># The unlucky ones wait for a seat BEFORE their own 15 s starts.</span>
+p50_latency = <span class="c-st">15</span> s
+p99_latency = <span class="c-st">15</span> s (queue) + <span class="c-st">15</span> s (own decode) = <span class="c-st">30</span> s
+
+<span class="c-cm"># Raising the cap to 256 does NOT halve the wait. Step time grows</span>
+<span class="c-cm"># with the batch, so seat_time rises too — and KV memory may not fit.</span></pre>
+
+    <p>That last comment is the part people get wrong. Raising <code class="inline">max_num_seqs</code> converts queueing delay into service delay: more requests are admitted, each one goes slower, and the median gets worse while the tail gets better. Lowering it does the reverse. There is no setting that improves both, and no amount of GPU utilisation tells you which side of the curve you are on — only the latency distribution does, which is why <a class="xref" href="/operations/evaluation-and-observability/measuring-agent-latency">measuring agent latency</a> insists on percentiles rather than averages.</p>
+
+    <p>Note also what the arithmetic says about hardware. If 72 requests are queueing because the seat cap is 128, a second GPU helps. If they are queueing because each seat is held for 15 s by a verbose model, a second GPU buys you exactly one more batch of the same slowness, and shortening the output would have been free.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Agent traffic is the awkward case.</h3>
+
+    <p>Continuous batching was designed for chat: one request, one long generation, one seat held once. An agent turn is nothing like that. It is a burst of short generations separated by tool calls, each one re-entering the queue, each one carrying a prompt that is mostly identical to the last.</p>
+
+    <ul>
+      <li><strong>You pay admission repeatedly.</strong> A ten-step <a class="xref" href="/concepts/the-agent-loop">agent loop</a> queues ten times. If the queue costs 2 s at p95, the user feels 20 s of pure waiting that no token-generation metric will ever show.</li>
+      <li><strong>Short outputs make the seat cap bind harder.</strong> Agent steps often emit a tool call of 60 tokens. Seats turn over fast, which is good, but prefill now dominates each step — so <code class="inline">max_num_batched_tokens</code>, not <code class="inline">max_num_seqs</code>, is the limit you are actually hitting.</li>
+      <li><strong>The prompt is nearly all repeat.</strong> System instructions, tool schemas and the transcript so far are resent every step. Without a prefix cache the server re-prefills them ten times; with one, the win is large enough that <a class="xref" href="/concepts/cache-affinity">cache affinity</a> — routing a session's steps back to the replica holding its KV blocks — becomes a bigger lever than the batching parameters themselves. See <a class="xref" href="/deep-dives/memory-and-context/kv-cache-budgeting-for-agent-loops">KV-cache budgeting for agent loops</a> for the memory side of that.</li>
+      <li><strong>Preemption is not free.</strong> When KV memory runs short the scheduler evicts a resident sequence and recomputes it later. Under agent traffic that eviction tends to land on the long-running task you cared about most. <a class="xref" href="/operations/agentops/batching-and-preemption">Batching and preemption</a> covers the operational shape of this.</li>
+    </ul>
+
+    <p>None of this applies to a hosted endpoint in the same way: with <a class="xref" href="/concepts/inference-providers">an inference provider</a> the scheduler is theirs, the seat cap is shared with strangers, and the only levers you keep are prompt length, output length and <a class="xref" href="/concepts/prompt-caching">prompt caching</a>. That is worth knowing before you conclude that self-hosting would be slower — on bursty agent traffic it frequently is not, because you can tune the admission limit for your own shape instead of inheriting one tuned for everyone's.</p>
+
+    <div class="callout tip">
+      <p>Run one experiment before you touch anything else. Fix your real prompt and output lengths, sweep <code class="inline">max_num_seqs</code> across roughly 16, 64, 128 and 256 at a fixed arrival rate, and plot completed requests per second against p95 latency. You get a curve with a knee, your workload sits on one side of it, and the knee moves when your output length does. That single plot settles more arguments — add a GPU, change the model, cut the prompt — than any benchmark somebody else ran, because every published throughput number is a measurement of a request mix that is not yours.</p>
+    </div>
+  </div>
+</section>

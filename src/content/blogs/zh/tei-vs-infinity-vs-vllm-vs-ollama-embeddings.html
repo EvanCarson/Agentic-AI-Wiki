@@ -1,0 +1,136 @@
+<p class="lede">把同一份 1200 token 的文档，交给四台配了 512 token 模型的嵌入服务器，你会拿到三种不同的答案，其中两种是沉默的，而且方向相反。Hugging Face 的 TEI 自 v1.9.0 起默认截断，保留开头。Ollama 默认截断，保留开头。vLLM 直接拒绝这个请求，而当你选择开启截断时，它保留的是<em>结尾</em>。Infinity 的 README 没说。而你的流水线里没有任何东西会报告刚才发生的是哪一种——所以「哪台嵌入服务器最快」是第二个问题，第一个问题是：是哪一台在悄悄决定你的向量到底是什么意思。</p>
+
+<section>
+  <h2>一览</h2>
+  <p>四台服务器，四种不同的存在理由。版本日期取自各项目自己的 GitHub releases 页面，读取时间为 2026 年 12 月 30 日。</p>
+
+  <table>
+    <thead>
+      <tr><th>项目</th><th>读到的最新版本</th><th>它是什么</th><th>部署形态</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>TEI（Hugging Face）</td><td>v1.10.1 —— 2026 年 12 月 2 日</td><td>专为编码器打造的 Rust 服务器，带 Candle 与 ONNX Runtime 后端</td><td>每个模型一个容器；CPU、CUDA、ROCm、Gaudi、ARM64</td></tr>
+      <tr><td>Infinity</td><td>v3.0.0 稳定版 —— 2026 年 10 月 26 日</td><td>基于 LibTorch 的独立 Rust 服务器；四者中模型类型覆盖最广</td><td>单进程，默认每张可见 GPU 一个副本</td></tr>
+      <tr><td>vLLM</td><td>v0.36.0 —— 2026 年 12 月 25 日</td><td>一个生成引擎，在同一个调度器上挂了个 pooling runner</td><td>你可能已经在为聊天跑着的那个引擎</td></tr>
+      <tr><td>Ollama</td><td><code>/api/embed</code></td><td>一个顺带暴露了嵌入接口的本地模型管理器</td><td>笔记本或单台机器上的一个二进制</td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/tei-vs-infinity-vs-vllm-vs-ollama-embeddings/compare-overlong-input.svg" alt="示意图：一份 1200 token 的文档经由四台服务器发给一个 512 token 的模型。TEI 嵌入前 512 个 token，Ollama 嵌入前 512 个 token，vLLM 返回错误、除非设了 truncate_prompt_tokens 才保留最后 512 个，而 Infinity 的 README 没有记录这一行为。" width="900" height="360" loading="lazy" />
+    <figcaption>同一份输入、同一个模型上限，三种结果——而其中只有一种会告诉你它发生了。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>TEI —— 编码器专家，外加两个值得知道的破坏性变更</h2>
+  <p>TEI 是四者中最窄的一个，也是把自己那件事做得最好的一个：一台为编码器模型打造的 Rust 服务器，有一条面向 safetensors 的 Candle 路径和一条 ONNX Runtime 路径，而 Intel MKL 支持在 v1.8.2 里被修好——它自 v1.7.0 起就坏着。硬件覆盖是它另一项优势：v1.9.0（2026 年 2 月 17 日）加上了 Blackwell（sm100、sm120），v1.9.4（9 月 15 日）加上了 ARM64 的 Dockerfile、一个覆盖 sm_121（面向 DGX Spark GB10）的多架构 CUDA 镜像，以及最小化的 AMD ROCm 支持。</p>
+
+  <h3>两个在你脚下被改掉的默认值</h3>
+  <p>v1.9.0 带了两个在运行时不会自报家门的破坏性变更。第一个：<code>--auto-truncate</code> 现在默认为 <code>true</code>。第二个：默认的 GeLU 现在是 tanh 近似，而不再是经由 <code>erf</code> 的精确 GeLU。两者都不报错、都不打日志，而且都会改变向量。如果你在 v1.8 上嵌入了一份语料，却在 v1.9 或更高版本上服务查询，那你的查询向量和你存下的向量就是出自两个略有差别的函数——一个小小的效应，表现起来则完全像是检索质量莫名其妙掉了几个点。</p>
+
+  <h3>运维面</h3>
+  <p>v1.10.0（2026 年 11 月 25 日）是可观测性那一版：OTLP HTTP/protobuf 导出、JSON 日志里的 trace ID、可配置的 HTTP 路由前缀，以及更细的 Prometheus 直方图分辨率。它同时带了一个破坏性的指标变更——把 <code>PROMETHEUS_PORT</code> 设成 API 端口之外的端口后，指标<em>只</em>在那个端口上提供，于是既有的抓取目标会停止工作。而 v1.10.1 对一处疮疤很坦诚：Gaudi 的 <code>hpu-1.10.1</code> 镜像不可用，因为被 pin 住的上游基础镜像已经解析不到了，于是 <code>hpu-1.10.0</code> 成了最新可用的 Gaudi 构建。</p>
+</section>
+
+<section>
+  <h2>Infinity —— 唯一一台覆盖了别人不覆盖的检索形态的服务器</h2>
+  <p>Infinity 的 v3 线在 2026 年 10 月 26 日迎来首个稳定版 v3.0.0：一台以 LibTorch 做推理的原生 Rust HTTP 服务器。到 v3.0.2-beta.1（10 月 31 日）为止，Candle 后端被移除，于是 CUDA 与 CPU 两个镜像都跑原生 LibTorch；块注意力请求会被分组，队列 token 上限也可用了。更老的 v1 线仍在并行维护——0.0.80（2026 年 11 月 9 日）要求 Python 3.11 或更高，并把容器迁到 Ubuntu 24.04——而那条线保留了更广的 ONNX 与 TensorRT 路径。</p>
+
+  <p>选它的理由是覆盖面。v3 服务器在一个进程里处理稠密文本与多模态嵌入、ColBERT 式的 token 向量检索、SPLADE 稀疏嵌入、交叉编码器重排、序列分类与奖励打分，以及 token 分类／NER。如果你的检索栈用到<a href="/zh/deep-dives/retrieval-and-rag/late-interaction-retrieval">后交互检索</a>或<a href="/zh/deep-dives/retrieval-and-rag/hybrid-search-and-reranking">带稀疏一路的混合搜索</a>，那么在这四者里，Infinity 是唯一一台不用再起第二个服务就能把这些全服务下来的。</p>
+
+  <p>它也是四者中唯一带队列优先级机制的：v3.0.1-beta.2 加了一个 <code>service_tier</code> 请求字段，配一个可配置的优先级加成，再下一个 beta 又加了 service-tier 计费头。这是给那种「要向承诺不同的租户提供嵌入服务」的人准备的功能，是一个窄但真实的需求——见<a href="/zh/operations/agentops/multi-tenancy-for-agents">智能体的多租户</a>。</p>
+
+  <p>这份宽度的代价是：v3 稳定版才两个月大，有用的功能还在 beta 里陆续落地，而 README 既没写截断默认值，也没写对应的开关。对一台整个工作就是把文档变成向量的服务器来说，最后那个缺口，是你把一次回填托付给它之前该先堵上的那一个。</p>
+</section>
+
+<section>
+  <h2>vLLM —— 已经在跑了，也是唯一会拒绝的那一个</h2>
+  <p>vLLM 在 2026 年 12 月 25 日到了 v0.36.0，之前是 12 月 8 日的 v0.35.0 和 11 月 16 日的 v0.34.0。嵌入这块的工作明显是活的而不是残留的：v0.36.0 加入了 SigLIP2 NaFlex 嵌入模型，v0.35.0 加入了带原生 <code>/classify</code> 支持的 ShieldGemma 2，外加一个针对 Sentence Transformers 模块路径包含的安全修复。</p>
+
+  <p>机制上，pooling 模型跑在与生成同一个引擎上。你选上 pooling runner（<code>--runner pooling</code>，多数情况下会被自动检出），通过 pooler 配置设一个非默认的 task，然后提供兼容 OpenAI 的 <code>/v1/embeddings</code> 端点。<code>--convert embed</code> 能把任意架构变成一个嵌入模型，而文档自己也提醒：专门训练过的嵌入模型效果更好。Matryoshka 模型接受 <code>dimensions</code> 参数，那是检索里最便宜的一根存储杠杆，也是团队最常搁在地上不捡的那一根。</p>
+
+  <p>共用引擎有两个后果。好的那个：如果你本来就在为聊天跑 vLLM，那嵌入不会让你多一个服务、多一个镜像、多一块 on-call 面，而那些调度器旋钮也是你已经调过的——这些旋钮到底在权衡什么，见<a href="/zh/concepts/continuous-batching">连续批处理</a>。别扭的那个：你的嵌入回填和智能体的生成流量，现在要抢同一批座位，而回填恰恰是那种会把座位填满的工作负载。</p>
+
+  <p>在超长输入这件事上，vLLM 是四者中唯一会大声失败的：请求会对着模型的最大长度报错，而生效的上限在 pooler 设了 <code>max_embed_len</code> 时取它、否则取 <code>max_model_len</code>。截断是按请求选择开启的，通过 <code>truncate_prompt_tokens</code>——而它保留的是<em>最后</em> k 个 token。右截断并不被原生支持。于是，开了截断的 vLLM 和用着默认值的 TEI，会从同一份文档里产出不同的向量，方向相反，而两边都不会警告。</p>
+</section>
+
+<section>
+  <h2>Ollama —— 那个图方便的端点，以及该改掉的默认值</h2>
+  <p><code>/api/embed</code> 接受一个字符串或一个字符串列表，每条输入返回一个向量，另有 <code>dimensions</code>、<code>keep_alive</code>（默认五分钟）与 <code>truncate</code>。多模态模型在同一次调用里接受 text、image 与 audio 对象；video 不被接受。更老的 <code>/api/embeddings</code> 只收单个 <code>prompt</code>，已被取代。</p>
+
+  <p>要设的那个参数是 <code>truncate</code>。它默认为 <code>true</code>，会把每条输入的末尾切掉以塞进上下文长度；把它设成 <code>false</code>，超长输入就会改为返回一个错误。在笔记本上、对着你自己切好的文档，这个默认值是种方便。在一次回填里，它是一个被施加到「每一份你的切分器搞错了的文档」上的、沉默的数据质量决定——这也是为什么，如果你只从这篇文章里带走一行，那就是 <code>"truncate": false</code> 该出现在你的摄取客户端里。</p>
+
+  <p>这里其他的都不是批评。Ollama 是一个顺带做嵌入的模型管理器，它是从一台本地机器里取出一个向量最快的办法，而文档没有声明任何最大批量——意味着实际上限就是内存，而你会靠经验把它找出来。对<a href="/zh/deep-dives/retrieval-and-rag/local-first-retrieval">本地优先的检索</a>来说，这是对的取舍。对一份百万量级的语料来说，它不是那个工具，而它也没自称是。</p>
+</section>
+
+<section>
+  <h2>横向对比</h2>
+
+  <h3>一份塞不下的文档会遭遇什么</h3>
+  <figure>
+    <img src="/blogs/tei-vs-infinity-vs-vllm-vs-ollama-embeddings/data-feature-matrix.svg" alt="四台服务器对三个轴的矩阵：超长输入时的行为、截断后文档哪一端活下来，以及服务器按什么单位批处理。TEI 与 Ollama 沉默截断并保留开头，vLLM 报错、在选择开启截断时保留结尾，而 Infinity 的 README 两者都没记录。" width="900" height="400" loading="lazy" />
+    <figcaption>红色格子是沉默的那些。两台服务器一声不响地改了你的向量，而且它们对「该留哪一半」意见相反。</figcaption>
+  </figure>
+
+  <p>这样归类之后，那个模式就很难再视而不见。两台为易用性优化的服务器默认截断并保留开头；那台为吞吐优化的引擎默认报错、被要求时保留结尾；而模型覆盖最广的那一台，把这个问题留给了读者。按各自的立场看，这些都不算错——一个会报错的默认值在 notebook 里是不友好的，而一个会截断的默认值在流水线里是不友好的——但合起来，它们意味着「我们在新服务器上重新嵌入了这份语料」是一句能改变检索质量的话，而原因没有任何人记录在案。</p>
+
+  <p>务实的防线是：干脆别在这件事上依赖服务器。在你的摄取代码里用模型自己的分词器去数 token，在那里切分，并把每一台服务器都配置成报错。那么一份塞不下的文档就成了一张缺陷单，而不是一个稍微差一点的向量。<a href="/zh/operations/agentops/reindexing-and-embedding-migrations">重建索引与嵌入迁移</a>讲了为什么这件事对嵌入远比对生成重要：这里没有「部分切换」可以藏身。</p>
+
+  <h3>服务器按什么单位批处理</h3>
+  <p>四台都做批处理，而且没有两台按同一个单位。TEI 对着一份 token 预算工作——<code>max-batch-tokens</code>，而 v1.8.3 修掉了 <code>max_input_length</code> 超过它时的那个无限循环。Infinity v3 把块注意力请求分组，并提供可选的队列 token 上限。vLLM 用的是它的生成调度器，于是你的嵌入请求和聊天一样，受同一组每迭代的 token 与序列上限约束。Ollama 批处理的是你发过去的那个列表，没有任何有文档的天花板。</p>
+
+  <p>这正是为什么这些服务器之间公布出来的吞吐比值可以如此自由地互相矛盾。一个固定<em>每秒请求数</em>的基准，在一台按 token 预算的服务器上和在一台按序列数封顶的服务器上，测的是不同的东西；而一个固定<em>批大小</em>的基准，随序列长度不同测的是不同的工作量。2026 年的几份比较，有的把 TEI 排在 vLLM 前面（BERT 系编码器、短输入），有的把 vLLM 排在前面（Qwen3 规模的嵌入模型）——两者都可能是真的，因为那是不同的实验。</p>
+
+  <h3>你真正在选的是什么</h3>
+  <p>横过来看，这个决定不是性能，因为对多数团队来说嵌入层并不是瓶颈，而且公布的比值反正也迁移不过来。它是一个关于运维面与模型覆盖的问题。vLLM 要你不加服务、接受争抢。TEI 要你每个模型跑一个容器，回报是最好的硬件覆盖与最成熟的指标。Infinity 要你接受一条年轻的稳定线，回报是多向量与稀疏检索在同一个进程里。Ollama 要你接受没有真正的容量叙事，回报是一条命令就能用的端点。</p>
+</section>
+
+<section>
+  <h2>什么时候该选哪个</h2>
+  <table>
+    <thead>
+      <tr><th>情形</th><th>选</th><th>因为</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>你本来就在为智能体的生成跑 vLLM</td><td>vLLM</td><td>不多一个服务；但要把回填隔离开，否则它会把智能体要用的座位吃掉</td></tr>
+      <tr><td>在混杂硬件上跑 BERT 系编码器</td><td>TEI</td><td>加速器覆盖最广、指标最成熟——先去看 v1.9.0 那两个默认值变更</td></tr>
+      <tr><td>同一套栈里要 ColBERT、SPLADE 或重排器</td><td>Infinity</td><td>四者中唯一能在一个进程里把这些全服务下来的</td></tr>
+      <tr><td>一台笔记本、一个原型、一台单机</td><td>Ollama</td><td>一条命令就能拿到向量——第一天就把 <code>"truncate": false</code> 设上</td></tr>
+      <tr><td>在租来的 GPU 上做一次大规模一次性回填</td><td>测两个</td><td>比值会随模型家族与序列长度翻转；别人的数字不是你的</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="faq">
+  <h2>常见问题</h2>
+  <h3>截断真的会那么大地改变检索质量吗？</h3>
+  <p>这完全取决于带答案的那段文字坐在哪里。丢掉末尾的截断，对那些第一段就承载了含义的文档无害，而对任何带结论、带末尾表格或带附加元数据的文档则是毁灭性的。问题不在量级；问题在于事后你看不出哪些文档受了影响。</p>
+  <h3>我能不能把最大长度设得很大，然后无视这件事？</h3>
+  <p>只能设到模型训练过的序列长度为止，而且过了大约几百个 token 之后，多数嵌入模型是在稀释而不是在富集——给 8000 个 token 一个向量，是把太多东西平均掉了。真正的解法是你自己掌控的切分，而不是一个更高的天花板。</p>
+  <h3>vLLM 默认报错是对的行为吗？</h3>
+  <p>对流水线来说，是的，这也正是我们会把另外三个配置成与它一致的原因。对交互式使用来说它很烦人，而这大概就是另外三个选了别的做法的原因。要点不是哪个默认值在哪里都正确；要点是你正在继承一个。</p>
+  <h3>TEI 那个 GeLU 变更真的要紧吗？</h3>
+  <p>那是一个很小的数值差异，不是「全部重建索引」的紧急事件。它要紧，是因为它会和「写下你索引的那个版本」与「回答你查询的那个版本」之间所有其他悄悄不同的东西累加起来——也因为「检索质量莫名掉了两个点」恰恰是那种没人会归因到一次服务器升级上的症状。</p>
+  <h3>哪一个最快？</h3>
+  <p>按这个问法无法回答，而 2026 年的基准文献正好证明了这一点——排序在 BERT 系编码器与 Qwen3 规模模型之间会翻转，在短查询与长文档之间又会再翻转一次。如果吞吐真的决定你的选择，那就用你自己的模型、在你自己的序列长度上、把并发固定住跑一遍，并报告完整的延迟分布，而不是一个单一的比值。</p>
+</section>
+
+<section>
+  <h2>延伸阅读</h2>
+  <h3>本站：</h3>
+  <ul>
+    <li><a href="/zh/concepts/continuous-batching">连续批处理</a> —— 这些服务器暴露的调度器旋钮究竟在彼此权衡什么。</li>
+    <li><a href="/zh/operations/agentops/reindexing-and-embedding-migrations">重建索引与嵌入迁移</a> —— 为什么一次嵌入变更没有部分切换可言。</li>
+    <li><a href="/zh/deep-dives/retrieval-and-rag/late-interaction-retrieval">后交互检索</a> —— 这四台里只有一台服务的那种 ColBERT 形态。</li>
+    <li><a href="/zh/deep-dives/retrieval-and-rag/local-first-retrieval">本地优先的检索</a> —— Ollama 是正确答案的那个场合。</li>
+    <li><a href="/zh/blogs/openai-vs-cohere-vs-voyage-vs-qwen3-embeddings">OpenAI vs Cohere vs Voyage vs Qwen3 嵌入模型</a> —— 这个决定里属于「选模型」的那一半。</li>
+  </ul>
+  <h3>项目来源：</h3>
+  <ul>
+    <li><a href="https://github.com/huggingface/text-embeddings-inference/releases">huggingface/text-embeddings-inference —— releases</a></li>
+    <li><a href="https://github.com/michaelfeil/infinity/releases">michaelfeil/infinity —— releases</a></li>
+    <li><a href="https://github.com/vllm-project/vllm/releases">vllm-project/vllm —— releases</a></li>
+    <li><a href="https://github.com/ollama/ollama/blob/main/docs/api.md">ollama/ollama —— API 文档</a></li>
+  </ul>
+</section>
