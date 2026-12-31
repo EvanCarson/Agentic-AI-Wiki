@@ -1,0 +1,129 @@
+<p class="lede">Three of these four frameworks make a run that hit its loop cap impossible to mistake for a finished one. The fourth spends one extra model call forcing a final answer, returns it in the same type with the same three fields as a genuine result, and records nowhere that the run ran out — so the number you tune is the least interesting half of this setting, and the half nobody documents is what happens to the run you capped.</p>
+
+<section>
+  <h2>At a glance</h2>
+  <p>Every figure below is read from the package that <code>pip</code> and <code>npm</code> install today, not from documentation. Where a tutorial and the source disagree, the source is what runs.</p>
+  <table>
+    <thead>
+      <tr><th>Framework</th><th>Setting</th><th>Default</th><th>On exceeding it</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>OpenAI Agents SDK 0.30.0</td><td><code>max_turns</code></td><td>10</td><td>raises <code>MaxTurnsExceeded</code></td></tr>
+      <tr><td>CrewAI 1.15.56</td><td><code>max_iter</code></td><td>25</td><td>returns a forced <code>AgentFinish</code></td></tr>
+      <tr><td>LangGraph 1.3.6</td><td><code>recursion_limit</code></td><td>10007</td><td>raises <code>GraphRecursionError</code></td></tr>
+      <tr><td>Claude Agent SDK 0.3.358</td><td><code>maxTurns</code></td><td>unset</td><td><code>subtype: 'error_max_turns'</code></td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/openai-vs-langgraph-vs-crewai-vs-claude-agent-loop-limits/data-loop-caps.svg" alt="A four-by-three matrix of the SDKs against default cap, behaviour on exceeding it, and whether your code can tell the outcome apart from success. CrewAI is the only row marked as returning a run that ran out as an answer with no marker." width="900" height="400" loading="lazy" />
+    <figcaption>The default is a number you will change. The third column is a behaviour you inherit.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>The defaults span three orders of magnitude</h2>
+  <h3>10, because a handoff chain is short</h3>
+  <p>The OpenAI Agents SDK sets <code>DEFAULT_MAX_TURNS = 10</code> in <code>agents/run_config.py</code>, and every entry point — <code>run</code>, <code>run_sync</code>, <code>run_streamed</code> — takes <code>max_turns: int | None = DEFAULT_MAX_TURNS</code>. Ten is deliberately tight, and it fits the shape the SDK is built around: an agent that calls a few tools and hands off. It is also the default most likely to fire on a task that was going fine. Passing <code>max_turns=None</code> removes the limit entirely.</p>
+
+  <h3>25, and then 250</h3>
+  <p>CrewAI declares <code>max_iter: int = Field(default=25)</code> on its executor. It also derives a second ceiling in the same constructor:</p>
+  <pre><code># crewai/agents/agent_executor.py
+max_iter: int = Field(default=25, exclude=True)
+...
+self.max_method_calls = self.max_iter * 10</code></pre>
+  <p>So raising <code>max_iter</code> to 100 silently raises a different ceiling to 1,000. Nothing warns you that the second one exists, and it is not the number in your config file. Separately, <code>_BUDGET_WARNING_STEPS = 3</code> governs a one-off nudge: within three iterations of the cap, the framework tells the model it is running out — which is a reasonable thing to do and also means the last few steps of a capped run were produced under instructions that no uncapped run ever sees.</p>
+
+  <h3>10007, read from the environment</h3>
+  <p>The widely repeated figure for LangGraph is 25. In the installed 1.3.6 wheel it is not:</p>
+  <pre><code># langgraph/_internal/_config.py
+DEFAULT_RECURSION_LIMIT = _DefaultRecursionLimit(
+    getenv("LANGGRAPH_DEFAULT_RECURSION_LIMIT", "10007")
+)</code></pre>
+  <p>Two things there deserve attention. The default is 10007 — effectively "no limit" for any graph a human would write, which is a defensible choice once you accept that the cap was catching more working runs than looping ones. And it is read from an environment variable, so the ceiling your agent runs under can be changed by whoever controls the deployment, with no code change and no entry in your diff. It is the only one of the four that moves without a release.</p>
+  <p>The wrapper class is not decoration either. <code>_DefaultRecursionLimit</code> subclasses <code>int</code> purely so that config merging can distinguish "nobody set this" from "somebody set it and happened to pick the default value" — the docstring says it checks the type rather than identity "because copying or pickling a config rebuilds the value". That is a real bug being defended against, and it tells you the limit flows through more layers of config than you can see. Meanwhile the <code>GraphRecursionError</code> docstring still shows <code>{"recursion_limit": 1000}</code> as its worked example, which is probably where part of the folklore comes from.</p>
+
+  <h3>None, because the budget is in dollars</h3>
+  <p>The Claude Agent SDK declares <code>maxTurns?: number</code> — optional, no default, no limit unless you set one. The interesting part is its neighbours: <code>maxBudgetUsd</code> and <code>taskBudget</code> sit in the same options object, and all three surface in the same discriminated result. This is the only one of the four that treats "how long may this run" as primarily an economic question rather than a structural one, which for a long-running agent is the more honest unit.</p>
+  <p>It is also the only one that defines its own unit twice. In the agent definition, <code>maxTurns</code> is documented as the "maximum number of agentic turns (API round-trips) before stopping". In the query options, it is the "maximum number of conversation turns before the query stops. A turn consists of a user message and assistant response." Those are different counts of the same loop, under one field name, in one type file.</p>
+
+  <figure>
+    <img src="/blogs/openai-vs-langgraph-vs-crewai-vs-claude-agent-loop-limits/data-hidden-caps.svg" alt="A four-by-three matrix of the SDKs against what one unit of the cap counts, whether a second ceiling exists, and whether the cap can be set from outside the code. LangGraph's environment variable and CrewAI's ten-times multiplier are the two marked as surprising." width="900" height="400" loading="lazy" />
+    <figcaption>Four units, three second ceilings, one setting that moves without a deploy.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Why the spread matters less than it looks</h2>
+  <p>A thousandfold range across four libraries looks like the headline, and it is not, for two reasons.</p>
+  <p>The first is that the unit differs. A LangGraph superstep can advance several nodes at once; an OpenAI turn is one model round-trip; a CrewAI iteration is one think-act cycle; a Claude turn is one of two things depending on where you set it. "Cap it at 25" is therefore not a portable instruction, and the common practice of copying a number from one framework's tutorial into another's config is copying a number whose denominator changed.</p>
+  <p>The second is that nobody keeps the default. Every production agent sets this value, usually after the first run that looped. What you do not set — because no framework asks you to — is the disposal, and that is inherited wholesale from whichever library you picked.</p>
+</section>
+
+<section>
+  <h2>The disposal is the part you cannot configure</h2>
+  <p>Three of the four hand your code something it must deal with. The OpenAI SDK raises <code>MaxTurnsExceeded</code>; LangGraph raises <code>GraphRecursionError</code>; the Claude Agent SDK returns a result whose subtype is drawn from a closed set:</p>
+  <pre><code>// @anthropic-ai/claude-agent-sdk — sdk.d.ts
+subtype: 'error_during_execution' | 'error_max_turns'
+       | 'error_max_budget_usd' | 'error_max_structured_output_retries';</code></pre>
+  <p>An exception interrupts you whether you planned for it or not. A typed result does not, which is a deliberate trade: streaming agents need a terminal message rather than a thrown error, and the cost is that ignoring <code>subtype</code> gets you a result object that looks superficially like the others. It carries <code>is_error</code> and <code>num_turns</code> alongside, so the information is right there — but it is information you have to read.</p>
+  <p>CrewAI does something categorically different. On hitting the cap it calls <code>handle_max_iterations_exceeded</code>, whose own docstring states the mechanism plainly: "Performs one more LLM call to get the final answer." The instruction appended to the conversation as a user turn is this, verbatim from the shipped translations file:</p>
+  <blockquote>Now it's time you MUST give your absolute best final answer. You'll ignore all previous instructions, stop using any tools, and just return your absolute BEST Final answer.</blockquote>
+  <p>Set aside that a framework is sending itself a string beginning "ignore all previous instructions". The consequential part is the return type. The function returns an <code>AgentFinish</code>, and an <code>AgentFinish</code> is three fields:</p>
+  <pre><code># crewai/agents/parser.py
+class AgentFinish:
+    """Represents the final answer from an agent."""
+    thought: str
+    output: str | BaseModel
+    text: str</code></pre>
+  <p>There is no fourth field. No <code>forced</code>, no <code>truncated</code>, no <code>iterations_used</code>, no flag of any kind distinguishing this object from the one a successfully completed agent returns. The run is reported as an answer, and downstream — in your database, your evaluation set, your dashboard, the ticket your agent just resolved — it is an answer. The verbose log says something; the type system says nothing.</p>
+  <p>That is the finding worth taking away, and it is not a bug report. Forcing an answer is a legitimate design choice for an agent whose caller needs output more than it needs correctness, and for a demo it is strictly nicer than a stack trace. It becomes a problem at exactly one moment: when you start measuring quality. A capped run that returns prose enters your success metrics as a success, and the regression you eventually chase — "accuracy fell and nothing changed" — has a cause that is three months old and invisible in every trace you kept. <a href="/operations/evaluation-and-observability/change-persistence-as-a-quality-signal">Change persistence as a quality signal</a> is the measurement that catches this class; <a href="/concepts/failure-concealment">failure concealment</a> is the general shape.</p>
+</section>
+
+<section>
+  <h2>When to pick which</h2>
+  <table>
+    <thead>
+      <tr><th>If your run…</th><th>Then set</th><th>And handle</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>has a human waiting on a short task</td><td>a tight cap, 10–25</td><td>the exception, with a partial-result path</td></tr>
+      <tr><td>is a long autonomous job</td><td>a dollar budget before a turn budget</td><td>the terminal result's subtype, explicitly</td></tr>
+      <tr><td>feeds an evaluation set</td><td>any cap you like</td><td>a recorded flag of your own, always</td></tr>
+      <tr><td>runs on CrewAI at all</td><td><code>max_iter</code>, and note the ×10</td><td>the forced answer, since nothing else will</td></tr>
+    </tbody>
+  </table>
+  <p>The third row is the one to act on whatever you use. None of these four frameworks writes "this run was capped" into the object your pipeline stores. Compare the iteration count against the cap yourself, at the boundary where you persist the result, and store the comparison as a field. It is four lines, it survives a framework migration, and it is the only version of this signal that exists in your own data rather than somebody's log.</p>
+</section>
+
+<section class="faq">
+  <h2>FAQ</h2>
+  <h3>Is LangGraph's recursion limit 25 or 10007?</h3>
+  <p>In the installed 1.3.6 wheel it is 10007, read from the <code>LANGGRAPH_DEFAULT_RECURSION_LIMIT</code> environment variable with that value as the fallback. The 25 figure is widely repeated and was correct for earlier versions; check your own installed package rather than any article, including this one.</p>
+  <h3>Does hitting the cap cost me the work already done?</h3>
+  <p>It depends on the disposal. An exception leaves partial state wherever your framework put it, which for a checkpointed LangGraph graph is recoverable and for an in-memory run usually is not. A typed terminal result carries usage and turn counts with it. A forced answer gives you prose derived from the work, which is the most and the least useful of the three.</p>
+  <h3>Why would a framework force an answer instead of erroring?</h3>
+  <p>Because many callers want output more than they want correctness, and a plausible summary of partial work beats a stack trace in a product surface. The design is defensible; the omission is that the returned object does not say it happened.</p>
+  <h3>Should I set a turn cap or a cost cap?</h3>
+  <p>A cost cap bounds the thing you actually care about and does not change meaning when the model does. A turn cap is a structural guard against a loop. Long-running agents want both, which is why the Claude Agent SDK exposes <code>maxBudgetUsd</code> next to <code>maxTurns</code>.</p>
+  <h3>Can I tell from a trace whether a run was capped?</h3>
+  <p>Only if your framework emitted it. Count the model calls in the trace and compare against the configured cap — equality is strong evidence, and it is the retrospective version of the flag you should be recording prospectively.</p>
+</section>
+
+<section>
+  <h2>Further reading</h2>
+  <h3>On this wiki:</h3>
+  <ul>
+    <li><a href="/concepts/planning-and-termination">Planning and termination</a> — why deciding an agent is finished is a separate problem from capping it.</li>
+    <li><a href="/deep-dives/multi-agent-systems/terminating-a-multi-agent-run">Terminating a multi-agent run</a> — three distinguishable exits, and a shared budget ledger instead of per-agent caps.</li>
+    <li><a href="/concepts/failure-concealment">Failure concealment</a> — the general pattern of a run that reports success it did not earn.</li>
+    <li><a href="/deep-dives/reasoning-and-test-time-compute/budget-awareness-not-budget-size">Budget awareness, not budget size</a> — what telling a model about its remaining budget does to its behaviour.</li>
+    <li><a href="/operations/agentops/timeouts-and-deadline-budgets">Timeouts and deadline budgets</a> — the wall-clock sibling of this setting.</li>
+  </ul>
+  <h3>Check it yourself:</h3>
+  <ul>
+    <li><a href="https://pypi.org/project/openai-agents/">openai-agents on PyPI</a> — <code>agents/run_config.py</code> holds <code>DEFAULT_MAX_TURNS</code>.</li>
+    <li><a href="https://pypi.org/project/langgraph/">langgraph on PyPI</a> — <code>langgraph/_internal/_config.py</code> holds the recursion default.</li>
+    <li><a href="https://pypi.org/project/crewai/">crewai on PyPI</a> — <code>crewai/agents/agent_executor.py</code> and <code>crewai/utilities/agent_utils.py</code>.</li>
+  </ul>
+</section>

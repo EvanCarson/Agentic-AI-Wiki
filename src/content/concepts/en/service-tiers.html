@@ -1,0 +1,74 @@
+<section class="phase">
+  <div class="phase-num">E29</div>
+  <div class="week">Concepts · AI Ecosystem</div>
+  <h2>Service tiers: the queue you asked for, and the one you got.</h2>
+  <p class="goal">You cannot read your own service tier out of your own request, because on both major APIs the values you are allowed to send and the values you get back are drawn from different vocabularies — Anthropic takes <code class="inline">auto</code> or <code class="inline">standard_only</code> and answers <code class="inline">standard</code>, <code class="inline">priority</code> or <code class="inline">batch</code>, three words you cannot send. A service tier is a preference you express and a fact the response reports, so every cost and latency dashboard grouped by the tier you requested is grouped by an intention.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>A tier buys admission, not speed.</h3>
+
+    <p>The intuition most people arrive with is that a premium tier makes the model think faster. It does not. The model, the weights and the tokens per second are the same; what changes is your position in the queue when capacity is contended. A service tier is an admission-control setting, and admission control only matters when there is something to be admitted past.</p>
+
+    <p>This has a consequence that surprises teams on their first capacity incident: a priority tier does nothing measurable on a quiet afternoon and everything on a Monday morning. If you benchmark tiers against each other on an idle endpoint you will measure noise and conclude the premium is a scam. The number a tier moves is not the median — it is the far tail, on the days you were going to be paged anyway. Measure it the way <a class="xref" href="/operations/evaluation-and-observability/measuring-agent-latency">measuring agent latency</a> insists on: percentiles, during contention, or not at all.</p>
+
+    <div class="callout">
+      <p>Tiers and <a class="xref" href="/operations/agentops/rate-limits-and-provider-capacity">rate limits</a> are different mechanisms and are often confused. A rate limit says how many requests you may send; a tier says what happens to the ones you sent when the provider is short of capacity. Raising one does not raise the other, and a 429 is not evidence that you need a better tier.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>The request vocabulary and the response vocabulary do not match.</h3>
+
+    <p>This is the part that breaks code. As of the <code class="inline">anthropic</code> Python SDK 2.25.0, the field on the way out and the field on the way back are typed over disjoint sets:</p>
+
+<pre class="standalone"><span class="c-cm"># What you may SEND  (message_create_params.py)</span>
+service_tier: Literal[<span class="c-st">"auto"</span>, <span class="c-st">"standard_only"</span>]
+
+<span class="c-cm"># What you may RECEIVE  (usage.py)</span>
+service_tier: Optional[Literal[<span class="c-st">"standard"</span>, <span class="c-st">"priority"</span>, <span class="c-st">"batch"</span>]]</pre>
+
+    <p>Not one value appears on both lines. Read the two literals together and the design becomes clear, and slightly counter-intuitive: <strong>you cannot ask for priority.</strong> <code class="inline">auto</code> means "use priority capacity if I have any, otherwise standard"; <code class="inline">standard_only</code> means "do not spend my priority capacity on this". The only choice the request field offers is whether to <em>decline</em> the premium queue. Whether you were in it is decided elsewhere, by a commitment you bought, and reported afterwards in <code class="inline">usage</code>.</p>
+
+    <p><code class="inline">batch</code> is stranger still: it is a value you can receive and have no way to send, because it describes a request that arrived through the asynchronous Batches path rather than the synchronous one. A function that round-trips the response tier back into the next request will therefore throw on a value the API itself produced.</p>
+
+    <p>OpenAI arranges the same idea differently and lands in the same place. The <code class="inline">openai</code> Python SDK 3.77.0 accepts six values — <code class="inline">auto</code>, <code class="inline">default</code>, <code class="inline">flex</code>, <code class="inline">scale</code>, <code class="inline">priority</code>, <code class="inline">fast</code> — where <code class="inline">auto</code> defers to the tier configured in Project settings, and the parameter's own documentation states plainly that when you set it, "the response body will include the <code class="inline">service_tier</code> value based on the processing mode actually used to serve the request. This response value may be different from the value set in the parameter."</p>
+
+    <div class="callout warn">
+      <p>Treat the request field as advisory and the response field as the record. If your usage pipeline groups spend or latency by the tier in your request log, it is grouping by what you hoped for. Join on the tier the response reported — which, as <a class="xref" href="/operations/economics-roi/cost-attribution">cost attribution</a> notes, is also the dimension the billing APIs will let you group by.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Speed is a second axis — on one API, and the same field on the other.</h3>
+
+    <p>Anthropic separates the two concerns. Alongside <code class="inline">service_tier</code> sits an independent <code class="inline">speed</code> parameter taking <code class="inline">standard</code> or <code class="inline">fast</code>, documented as enabling "high output-tokens-per-second inference", with some models requiring a <code class="inline">fast-mode-2026-02-01</code> beta header before they will accept it. It echoes back in <code class="inline">usage.speed</code> the same way the tier does. Two dials: which queue, and how fast the generation runs once you are being served.</p>
+
+    <p>OpenAI collapses both into one field, and documents the collision: setting <code class="inline">service_tier=fast</code> opts into Fast mode, and "the response will show <code class="inline">service_tier=priority</code> regardless of if you specify <code class="inline">fast</code> or <code class="inline">priority</code> in your request." Two distinct requests, one indistinguishable answer.</p>
+
+    <p>So the portability question has an unhappy answer. "Make this request faster" is two independent settings on one provider and one overloaded setting on another, and the overloaded one deliberately erases which of the two you chose. Any abstraction layer over multiple providers — see <a class="xref" href="/concepts/ai-gateways">AI gateways</a> and <a class="xref" href="/concepts/model-routing">model routing</a> — has to pick a lossy mapping here, and the loss is not symmetric: you can widen one field into two, but you cannot recover <code class="inline">fast</code> from a response that says <code class="inline">priority</code>.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>Choosing a tier is choosing which failure you prefer.</h3>
+
+    <p>Every tier is a position on one trade, and naming it that way makes the choice easy. You are deciding what should happen to a request the provider cannot serve immediately.</p>
+
+    <ul>
+      <li><strong>Premium / priority.</strong> It should go first, and you have pre-paid for the right. Worth it for the interactive path where a human is waiting, and for the <a class="xref" href="/concepts/human-in-the-loop">approval step</a> that blocks everything behind it. Usually bought as a commitment rather than per request — see <a class="xref" href="/operations/economics-roi/provisioned-throughput-and-commitments">provisioned throughput and commitments</a>.</li>
+      <li><strong>Standard.</strong> It should go in the normal queue. The right default for almost everything, including most agent loop steps, because the user is already waiting on ten of them and the eleventh is not where the latency lives.</li>
+      <li><strong>Flex / discounted.</strong> It may wait, and it is cheaper because it may. Correct for evaluation runs, backfills and anything on a schedule rather than a person.</li>
+      <li><strong>Batch.</strong> It may wait hours, for roughly half the price. Not a tier you select so much as a different endpoint you submit to — covered in <a class="xref" href="/concepts/batch-and-async-inference">batch and async inference</a>.</li>
+      <li><strong>Standard-only.</strong> It should <em>not</em> consume the priority capacity you are saving for the interactive path. The underrated one: on a provider where priority is a finite pool, every background job that silently drinks from it is a latency regression for the request a person is watching.</li>
+    </ul>
+
+    <p>That last entry is why <code class="inline">standard_only</code> exists as the one thing the request field can actually assert, and why the setting belongs in the code that runs your batch jobs and <a class="xref" href="/operations/agentops/scheduled-and-triggered-agents">scheduled agents</a> rather than in a global client config. A commitment is a shared resource; an agent fleet will exhaust it without ever reporting that it did.</p>
+
+    <div class="callout tip">
+      <p>Log the response tier, not the request tier, and alert on the disagreement. One line of telemetry — the ratio of responses reporting <code class="inline">priority</code> to requests sent with <code class="inline">auto</code> — tells you something no other metric does: whether the capacity you are paying for is actually being applied, and when it starts running out. Teams discover their commitment was exhausted by a nightly backfill in exactly one way, and it is this ratio, never the invoice, which arrives a month later with the median unchanged.</p>
+    </div>
+  </div>
+</section>

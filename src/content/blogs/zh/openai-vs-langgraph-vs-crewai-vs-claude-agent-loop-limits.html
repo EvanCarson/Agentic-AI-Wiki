@@ -1,0 +1,129 @@
+<p class="lede">这四个框架里有三个会让「撞上循环上限的一次运行」绝无可能被误认成一次完成的运行。第四个会多花一次模型调用去逼出一个最终答案，再用与真实结果相同的类型、相同的三个字段把它返回，而且哪儿也没记下这次运行是跑没了——所以你调的那个数字，是这项设置里最没意思的那一半；而没人写进文档的那一半，是「被你封顶的那次运行会遭遇什么」。</p>
+
+<section>
+  <h2>一眼看全</h2>
+  <p>下面每一个数字都读自今天 <code>pip</code> 与 <code>npm</code> 会装上的那个包，而不是读自文档。当教程与源码不一致时，跑起来的是源码。</p>
+  <table>
+    <thead>
+      <tr><th>框架</th><th>设置项</th><th>默认值</th><th>超出时</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>OpenAI Agents SDK 0.30.0</td><td><code>max_turns</code></td><td>10</td><td>抛出 <code>MaxTurnsExceeded</code></td></tr>
+      <tr><td>CrewAI 1.15.56</td><td><code>max_iter</code></td><td>25</td><td>返回一个被逼出的 <code>AgentFinish</code></td></tr>
+      <tr><td>LangGraph 1.3.6</td><td><code>recursion_limit</code></td><td>10007</td><td>抛出 <code>GraphRecursionError</code></td></tr>
+      <tr><td>Claude Agent SDK 0.3.358</td><td><code>maxTurns</code></td><td>未设</td><td><code>subtype: 'error_max_turns'</code></td></tr>
+    </tbody>
+  </table>
+
+  <figure>
+    <img src="/blogs/openai-vs-langgraph-vs-crewai-vs-claude-agent-loop-limits/data-loop-caps.svg" alt="一个四乘三的矩阵，比较这几个 SDK 的默认上限、超出时的行为，以及你的代码能否把这个结局与成功区分开。CrewAI 是唯一被标为「把跑没了的运行当成答案返回、且毫无标记」的那一行。" width="900" height="400" loading="lazy" />
+    <figcaption>默认值是一个你会去改的数字。第三列是一项你照单继承的行为。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>这些默认值横跨三个数量级</h2>
+  <h3>10，因为一条 handoff 链很短</h3>
+  <p>OpenAI Agents SDK 在 <code>agents/run_config.py</code> 里设了 <code>DEFAULT_MAX_TURNS = 10</code>，而每一个入口——<code>run</code>、<code>run_sync</code>、<code>run_streamed</code>——都接受 <code>max_turns: int | None = DEFAULT_MAX_TURNS</code>。十是刻意收紧的，而它也贴合这个 SDK 所围绕的那种形态：一个调用几个工具然后做 handoff 的智能体。它同时也是最可能在一个本来进行得好好的任务上触发的默认值。传 <code>max_turns=None</code> 可以把这个限制完全去掉。</p>
+
+  <h3>25，然后是 250</h3>
+  <p>CrewAI 在它的执行器上声明了 <code>max_iter: int = Field(default=25)</code>。它还在同一个构造函数里推导出了第二道上限：</p>
+  <pre><code># crewai/agents/agent_executor.py
+max_iter: int = Field(default=25, exclude=True)
+...
+self.max_method_calls = self.max_iter * 10</code></pre>
+  <p>于是把 <code>max_iter</code> 调到 100，会悄悄把另一道上限抬到 1000。没有任何东西提醒你第二道上限存在，而它也不是你配置文件里的那个数字。另外，<code>_BUDGET_WARNING_STEPS = 3</code> 管着一次性的提点：在距上限三次迭代以内时，框架会告诉模型它快用完了——这件事本身合情合理，同时也意味着一次被封顶的运行的最后几步，是在一份「任何未被封顶的运行都见不到」的指令下产出的。</p>
+
+  <h3>10007，读自环境变量</h3>
+  <p>关于 LangGraph，被广为重复的数字是 25。而在已安装的 1.3.6 wheel 里并不是：</p>
+  <pre><code># langgraph/_internal/_config.py
+DEFAULT_RECURSION_LIMIT = _DefaultRecursionLimit(
+    getenv("LANGGRAPH_DEFAULT_RECURSION_LIMIT", "10007")
+)</code></pre>
+  <p>这里有两件事值得留意。默认值是 10007——对任何人类会写出来的图来说，实际上就等于「没有上限」；一旦你接受「这道上限逮住的、本来好好的运行比打转的运行还多」，这就是个站得住脚的选择。而它是读自一个环境变量的，于是你的智能体所运行于其下的那道上限，可以由掌控部署的那个人去改，不需要改代码，也不会在你的 diff 里留下一行。这是四者中唯一一个不发版就能挪动的。</p>
+  <p>那个包装类也不是装饰。<code>_DefaultRecursionLimit</code> 继承 <code>int</code>，纯粹是为了让配置合并能把「没人设过这个」和「有人设了它，而且恰好挑中了默认值」区分开——其 docstring 写明它检查的是类型而不是同一性，「因为复制或 pickle 一份配置会把这个值重建出来」。那是一个正被防守的真实 bug，而它告诉你：这道上限流经的配置层数，比你看得见的要多。与此同时，<code>GraphRecursionError</code> 的 docstring 里给出的示例仍然写着 <code>{"recursion_limit": 1000}</code>——那大概正是那套民间传说的一部分来源。</p>
+
+  <h3>没有，因为预算是以美元计的</h3>
+  <p>Claude Agent SDK 声明的是 <code>maxTurns?: number</code>——可选、无默认值；你不设，就没有上限。有意思的是它的邻居：<code>maxBudgetUsd</code> 与 <code>taskBudget</code> 就在同一个 options 对象里，而这三者都浮现在同一个带判别式的结果里。这是四者中唯一一个把「这次运行可以跑多久」主要当成一个经济问题、而不是一个结构问题来处理的；而对一个长时运行的智能体来说，那才是更诚实的单位。</p>
+  <p>它也是唯一一个把自己的单位定义了两遍的。在 agent 定义里，<code>maxTurns</code> 被记作「停止之前最多多少个智能体回合（API 往返）」。而在 query options 里，它是「query 停止之前最多多少个对话回合。一个回合由一条用户消息和一次助手回复构成。」那是对同一个循环的两种不同计数，共用一个字段名，还在同一个类型文件里。</p>
+
+  <figure>
+    <img src="/blogs/openai-vs-langgraph-vs-crewai-vs-claude-agent-loop-limits/data-hidden-caps.svg" alt="一个四乘三的矩阵，比较这几个 SDK 中「一个上限单位算的是什么」「是否存在第二道上限」以及「能否从代码之外设置」。LangGraph 的环境变量与 CrewAI 的十倍乘数是被标为出人意料的那两格。" width="900" height="400" loading="lazy" />
+    <figcaption>四种单位、三道第二上限，以及一项不发版就能挪动的设置。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>为什么这个落差没有看上去那么要紧</h2>
+  <p>四个库之间上千倍的跨度看起来像是头条，而它不是，有两个原因。</p>
+  <p>第一是单位不同。一个 LangGraph superstep 可以一次推进好几个节点；一个 OpenAI turn 是一次模型往返；一次 CrewAI iteration 是一个「想—做」循环；而一个 Claude turn 要看你把它设在哪里，是两样东西中的一样。所以「把上限设成 25」压根不是一条可移植的指令；而那个常见做法——把一个框架教程里的数字抄进另一个框架的配置里——抄的是一个分母已经变了的数字。</p>
+  <p>第二是没人会留着默认值。每一个生产智能体都会设这个值，通常是在第一次打转之后。而你<em>不会</em>去设的——因为没有一个框架要求你设——是「怎么处置」，而那是从你挑的那个库那里整份继承来的。</p>
+</section>
+
+<section>
+  <h2>处置方式才是你配置不了的那部分</h2>
+  <p>四者中有三个会交给你的代码某样它必须去应付的东西。OpenAI SDK 抛 <code>MaxTurnsExceeded</code>；LangGraph 抛 <code>GraphRecursionError</code>；Claude Agent SDK 返回一个 subtype 取自封闭集合的结果：</p>
+  <pre><code>// @anthropic-ai/claude-agent-sdk — sdk.d.ts
+subtype: 'error_during_execution' | 'error_max_turns'
+       | 'error_max_budget_usd' | 'error_max_structured_output_retries';</code></pre>
+  <p>一个异常无论你有没有为它做准备都会打断你。一个带类型的结果不会——而这是一项刻意的取舍：流式智能体需要的是一条终止消息而不是一个被抛出的错误，代价则是忽略 <code>subtype</code> 会让你拿到一个表面上和别的差不多的结果对象。它旁边还带着 <code>is_error</code> 与 <code>num_turns</code>，所以信息就在那儿——但那是一份你得去读的信息。</p>
+  <p>CrewAI 做的则是性质完全不同的一件事。撞上上限时它调用 <code>handle_max_iterations_exceeded</code>，而这个函数自己的 docstring 把机制说得明明白白：「Performs one more LLM call to get the final answer.」被作为一条用户回合追加进对话的那句指令，逐字抄自已发布的翻译文件，是这样的：</p>
+  <blockquote>Now it's time you MUST give your absolute best final answer. You'll ignore all previous instructions, stop using any tools, and just return your absolute BEST Final answer.</blockquote>
+  <p>先把「一个框架在给自己发一句以『忽略之前所有指令』开头的字符串」这件事放到一边。真正有后果的部分是返回类型。这个函数返回一个 <code>AgentFinish</code>，而一个 <code>AgentFinish</code> 就是三个字段：</p>
+  <pre><code># crewai/agents/parser.py
+class AgentFinish:
+    """Represents the final answer from an agent."""
+    thought: str
+    output: str | BaseModel
+    text: str</code></pre>
+  <p>没有第四个字段。没有 <code>forced</code>、没有 <code>truncated</code>、没有 <code>iterations_used</code>，没有任何一种标志位能把这个对象和「一个成功完成的智能体所返回的那个」区分开。这次运行被当作一个答案报告出去，而在下游——在你的数据库里、你的评测集里、你的看板上、你的智能体刚刚解决掉的那张工单里——它就是一个答案。verbose 日志说了点什么；类型系统什么也没说。</p>
+  <p>这才是值得带走的那个发现，而它不是一份 bug 报告。对一个「调用方要产出甚于要正确」的智能体来说，逼出一个答案是一项正当的设计选择；而对一次演示来说，它严格地比一段调用栈更讨喜。它只在恰好一个时刻才变成问题：当你开始度量质量的时候。一次被封顶、却返回了文字的运行，会作为一次成功进入你的成功指标；而你最终要去追的那个回退——「准确率掉了，可什么都没改」——其成因在三个月前，并且在你保留的每一条轨迹里都不可见。<a href="/zh/operations/evaluation-and-observability/change-persistence-as-a-quality-signal">把「改动是否留存」当作质量信号</a>是逮住这一类的那个度量；<a href="/zh/concepts/failure-concealment">失败隐瞒</a>则是它的普遍形状。</p>
+</section>
+
+<section>
+  <h2>各自何时该选哪个</h2>
+  <table>
+    <thead>
+      <tr><th>如果你的运行……</th><th>那就设</th><th>并处理</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>有人正在等一个短任务</td><td>一个收紧的上限，10–25</td><td>那个异常，并留一条部分结果的通路</td></tr>
+      <tr><td>是一个长时自主作业</td><td>先设美元预算，再设回合预算</td><td>终止结果的 subtype，显式地处理</td></tr>
+      <tr><td>要喂进一个评测集</td><td>你喜欢的任何上限</td><td>一个你自己记下的标志位，永远要有</td></tr>
+      <tr><td>跑在 CrewAI 上，无论如何</td><td><code>max_iter</code>，并记住那个 ×10</td><td>那个被逼出的答案，因为别的什么都不会处理它</td></tr>
+    </tbody>
+  </table>
+  <p>第三行是那条无论你用什么都该照办的。这四个框架没有一个会把「这次运行被封顶了」写进你的管线所存下的那个对象里。请你自己把迭代次数与上限做比较——就在你持久化结果的那个边界上——并把这个比较结果作为一个字段存下来。四行代码，它熬得过一次框架迁移，而且它是这个信号唯一一个存在于你自己的数据里、而不是存在于某人日志里的版本。</p>
+</section>
+
+<section class="faq">
+  <h2>常见问题</h2>
+  <h3>LangGraph 的递归上限到底是 25 还是 10007？</h3>
+  <p>在已安装的 1.3.6 wheel 里是 10007，读自 <code>LANGGRAPH_DEFAULT_RECURSION_LIMIT</code> 这个环境变量，而该值是其回退默认。25 这个数字流传很广，并且对更早的版本是正确的；请去查你自己装着的那个包，而不要去信任何一篇文章，包括这一篇。</p>
+  <h3>撞上上限，会让我已经做完的活儿白费吗？</h3>
+  <p>这取决于处置方式。一个异常会把部分状态留在你的框架放它的地方——对一个带检查点的 LangGraph 图来说那是可恢复的，而对一次纯内存里的运行通常不是。一个带类型的终止结果会把用量与回合数一起带给你。而一个被逼出的答案给你的是从那些工作里派生出来的文字——这三者里最有用、也最没用的一个。</p>
+  <h3>一个框架为什么会去逼出一个答案，而不是报错？</h3>
+  <p>因为许多调用方要产出甚于要正确，而在一个产品界面上，一份对部分工作的可信总结胜过一段调用栈。这个设计站得住脚；站不住的是：那个返回的对象并没有说这件事发生过。</p>
+  <h3>我该设回合上限还是成本上限？</h3>
+  <p>成本上限框住的是你真正在意的那样东西，而且不会因为模型变了就改变含义。回合上限是针对打转的一道结构性防护。长时运行的智能体两者都想要——而这正是 Claude Agent SDK 把 <code>maxBudgetUsd</code> 摆在 <code>maxTurns</code> 旁边的原因。</p>
+  <h3>我能从一条轨迹里看出一次运行是不是被封顶了吗？</h3>
+  <p>只有在你的框架把它发出来的时候才行。数一数轨迹里的模型调用次数，拿它和配置的上限比——相等就是很强的证据；而这正是「你本该事前记录的那个标志位」的事后版本。</p>
+</section>
+
+<section>
+  <h2>延伸阅读</h2>
+  <h3>本站相关：</h3>
+  <ul>
+    <li><a href="/zh/concepts/planning-and-termination">规划与终止</a>——为什么「判定一个智能体干完了」和「给它封顶」是两个不同的问题。</li>
+    <li><a href="/zh/deep-dives/multi-agent-systems/terminating-a-multi-agent-run">给一次多智能体运行收尾</a>——三个可区分的出口，以及一本共享预算账（而不是按智能体的上限）。</li>
+    <li><a href="/zh/concepts/failure-concealment">失败隐瞒</a>——「一次运行报告了它并未挣到的成功」这一普遍模式。</li>
+    <li><a href="/zh/deep-dives/reasoning-and-test-time-compute/budget-awareness-not-budget-size">要的是预算意识，不是预算大小</a>——告诉模型它还剩多少预算，会对它的行为做什么。</li>
+    <li><a href="/zh/operations/agentops/timeouts-and-deadline-budgets">超时与期限预算</a>——这项设置在挂钟时间上的同胞。</li>
+  </ul>
+  <h3>自己去查：</h3>
+  <ul>
+    <li><a href="https://pypi.org/project/openai-agents/">PyPI 上的 openai-agents</a>——<code>agents/run_config.py</code> 里放着 <code>DEFAULT_MAX_TURNS</code>。</li>
+    <li><a href="https://pypi.org/project/langgraph/">PyPI 上的 langgraph</a>——<code>langgraph/_internal/_config.py</code> 里放着那个递归默认值。</li>
+    <li><a href="https://pypi.org/project/crewai/">PyPI 上的 crewai</a>——<code>crewai/agents/agent_executor.py</code> 与 <code>crewai/utilities/agent_utils.py</code>。</li>
+  </ul>
+</section>

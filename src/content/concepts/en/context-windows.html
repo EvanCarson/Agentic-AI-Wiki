@@ -2,17 +2,15 @@
   <div class="phase-num">B4</div>
   <div class="week">Concepts · Core Building Blocks</div>
   <h2>Context windows explained.</h2>
-  <p class="goal">The context window is the model's entire working memory for a single request. Everything the model "knows" in that moment — <a class="xref" href="/concepts/system-vs-user-prompts">system prompt</a>, history, <a class="xref" href="/concepts/what-is-rag">retrieved docs</a>, tool outputs, the question — lives there, and it is finite. This entry explains what counts against it, what happens when you exceed it, why a large window is not free space, and the <a class="xref" href="/concepts/context-engineering">design discipline of treating context as a managed budget</a>.</p>
+  <p class="goal">The number on the spec sheet is the one that almost never binds. A context window is three different numbers wearing one name — the request ceiling, the point where something starts rewriting your conversation, and the point where recall quietly degrades — and as of December 2026 the first is uniform across a vendor's whole lineup while the second is a default you have probably never set. Learn which of the three you are actually hitting, because the fix for each is different and only one of them errors.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
     <h3>One window, everything inside it.</h3>
 
-    <p>A model has no memory between API calls. Each request is processed from scratch over exactly the tokens you send. Anything it should recall across calls has to live in <a class="xref" href="/concepts/agent-memory">external memory</a> and be replayed into the window each time. The context window is the maximum length of that token sequence — input plus the output the model is generating. A "200K context window" means input and output together must fit in roughly 200,000 tokens.</p>
+    <p>A model has no memory between API calls. Each request is processed from scratch over exactly the tokens you send. Anything it should recall across calls has to live in <a class="xref" href="/concepts/agent-memory">external memory</a> and be replayed into the window each time. The context window is the maximum length of that token sequence — input plus the output being generated — and it is a single shared budget that everything competes for:</p>
 
-    <p>Critically, the window is a single shared budget. Everything competes for the same space:</p>
-
-<pre class="trace standalone"><span class="c-out">CONTEXT WINDOW  (e.g. 200,000 tokens total)
+<pre class="trace standalone"><span class="c-out">CONTEXT WINDOW  (ceiling: 1,000,000 tokens)
 +--------------------------------------------------------------+
 | system prompt        ~1,500 tok                              |
 | tool definitions     ~2,000 tok                              |
@@ -22,44 +20,80 @@
 | ............ remaining budget for the model's reply ........ |
 +--------------------------------------------------------------+</span></pre>
 
-    <p>The reply must fit in whatever is left. A long history can starve the model of room to answer — a failure that looks like "the model got cut off" but is really "you spent the budget on input."</p>
+    <p>So far, so familiar. What has changed is that the ceiling stopped being the interesting part of this picture. Across Anthropic's December 2026 lineup the context window and the maximum output are <em>identical on every model</em> — 1M and 128K, from the cheapest tier to the most expensive — which means the window size no longer distinguishes one model from another and no longer explains a cost or quality difference between them. See <a class="xref" href="/concepts/model-families">the model landscape</a> for what does.</p>
+
+    <p>A number that is the same everywhere cannot be the number that constrains you. Two others can.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 2</div>
-    <h3>It is measured in tokens, not words or characters.</h3>
+    <h3>It is measured in tokens, and you can ask before you send.</h3>
 
-    <p>Budgeting in characters or words will mislead you. Roughly: ~4 characters per token for typical English, so ~750 words per 1,000 tokens — but code, JSON, non-English text, and whitespace all change the ratio (non-English often costs 2–4× more per word; see the LLM mental model). Never guess; count. Providers expose token-counting endpoints and tokenizer libraries so you can size inputs before sending them, which matters when you must guarantee room for the output.</p>
+    <p>Budgeting in characters or words will mislead you. Roughly four characters per token for typical English, so about 750 words per 1,000 tokens — but code, JSON, non-English text and whitespace all change the ratio, and non-English prose often costs two to four times more per word. Never estimate from a character count when the answer matters.</p>
+
+    <p>Count instead. Every major API exposes a token-counting endpoint that accepts the <em>whole</em> request — system prompt, tool definitions, images, the lot — and returns what it would consume. This is not a nicety. Tool definitions and system prompts are the two components teams routinely forget to count, and they are the two that are paid on every single turn of an agent loop.</p>
+
+    <div class="callout">
+      <p>Count the request, not the message. A 2,000-token tool catalogue is 2,000 tokens on turn one and 2,000 tokens again on turn twenty; a 20-step agent run has paid for it twenty times. The cheapest context optimisation available to most agents is deleting tools nobody calls — see <a class="xref" href="/deep-dives/tool-capability-design/measuring-your-tool-surface">measuring your tool surface</a>.</p>
+    </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>What happens at the limit.</h3>
+    <h3>The three limit failures — and the one that no longer belongs to your framework.</h3>
 
-    <p>Three distinct failure shapes, often confused:</p>
+    <p>Exceeding a budget has three distinct shapes, routinely confused:</p>
     <ul>
-      <li><strong>Hard rejection.</strong> If input alone exceeds the window, the API returns an error before generating anything. Clean to detect, annoying in production if unhandled.</li>
-      <li><strong>Output truncation.</strong> Input fits but leaves little room; the model stops mid-sentence (or mid-JSON) when the combined length hits the limit or your <code class="inline">max_tokens</code> cap. The classic symptom: malformed JSON because generation was cut before the closing brace.</li>
-      <li><strong>Silent eviction.</strong> Many chat frameworks auto-trim old messages to make a long conversation fit. The request succeeds, but the model genuinely no longer sees the dropped turns. "The bot forgot what I said ten minutes ago" is usually this, not a model defect.</li>
+      <li><strong>Hard rejection.</strong> Input alone exceeds the ceiling and the API errors before generating anything. Clean to detect, annoying in production if unhandled, and — now that ceilings are measured in millions — rare.</li>
+      <li><strong>Output truncation.</strong> Input fits but leaves little room, so generation stops mid-sentence or mid-JSON when the combined length hits the limit or your <code class="inline">max_tokens</code> cap. The classic symptom is malformed JSON, because the closing brace was the token that did not fit.</li>
+      <li><strong>Silent eviction.</strong> Something drops older content to make the request fit. The call succeeds, and the model genuinely cannot see what was removed. "It forgot what I said ten minutes ago" is almost always this.</li>
     </ul>
 
+    <p>Silent eviction used to be your chat framework's undocumented business. It is now a documented, configurable feature of the API itself, and that is the single most important change to this topic in two years. Anthropic's context-management betas define three edits the platform applies <em>server-side</em>, each on a trigger you set:</p>
+
+    <ul>
+      <li><code class="inline">compact_20260112</code> — summarises older context automatically. Its trigger, per the parameter's own documentation, <strong>defaults to 150,000 input tokens</strong>.</li>
+      <li><code class="inline">clear_tool_uses_20250919</code> — drops old tool results, with <code class="inline">keep</code> for how many recent tool uses survive, <code class="inline">exclude_tools</code> for ones that are never cleared, and <code class="inline">clear_at_least</code>, which says context "will only be modified if at least this many tokens can be removed".</li>
+      <li><code class="inline">clear_thinking_20251015</code> — drops <a class="xref" href="/concepts/reasoning-models">reasoning blocks</a> from earlier turns.</li>
+    </ul>
+
+    <p>Work a real loop against that trigger. A coding agent with a 1,500-token system prompt and a 2,000-token tool catalogue, reading files that average 6,000 tokens a step, accumulates input like this:</p>
+
+<pre class="standalone"><span class="c-cm"># Fixed overhead, paid every single turn.</span>
+overhead    = <span class="c-st">1500</span> (system) + <span class="c-st">2000</span> (tools) = <span class="c-st">3500</span> tok
+
+<span class="c-cm"># Each step appends its tool result to the transcript.</span>
+input(n)    = overhead + n * <span class="c-st">6000</span>
+
+input(<span class="c-st">10</span>)  =  <span class="c-st">63,500</span> tok   <span class="c-cm"># 6% of the ceiling. Nothing happens.</span>
+input(<span class="c-st">25</span>)  = <span class="c-st">153,500</span> tok   <span class="c-cm"># compaction fires. History is summarised.</span>
+input(<span class="c-st">26</span>)  =  <span class="c-st">~20,000</span> tok  <span class="c-cm"># post-compaction, and climbing again.</span>
+
+<span class="c-cm"># Over a 120-step session that is four or five summarisation</span>
+<span class="c-cm"># passes. The 1M ceiling was never approached once.</span></pre>
+
+    <p>Twenty-five steps is a short session for a coding agent. The ceiling was approached to six per cent and then to fifteen, and a summariser ran five times over material the model will answer from for the rest of the run — on a default, not a decision.</p>
+
+    <p>Read that default again, because it is the number this entry exists to put in front of you. On a 1,000,000-token ceiling, the point at which your conversation starts being rewritten is 150,000 — fifteen per cent of the way up. An agent that never comes close to the advertised window can be compacted dozens of times in a long session, and the ceiling you chose the model for will never once be the thing that bit you.</p>
+
     <div class="callout warn">
-      <p>The dangerous one is silent eviction, because nothing errors. The model answers confidently using only the surviving context. If your framework auto-trims, know its policy — what it drops, in what order — or you will ship "amnesia" bugs you cannot reproduce.</p>
+      <p>Silent eviction is still the dangerous failure, but the reason has inverted. It used to be dangerous because nothing reported it. It is now dangerous because something does: the token-counting endpoint will tell you what context management would do to a given request, and the response tells you what it did. The bug is no longer invisible — it is unexamined. If you enable compaction and never read either, you have accepted a summariser in your agent loop whose output you have not seen.</p>
     </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 4</div>
-    <h3>A big window is not free space.</h3>
+    <h3>A big window is not free space — and the two costs are measured on different pages.</h3>
 
-    <p>"Just use the 1M-token model and dump everything in" fails on three axes:</p>
+    <p>"Just use the 1M model and dump everything in" fails on three axes, and it is worth being precise about which is which, because two of them are now quantified well enough to plan against.</p>
+
     <ul>
-      <li><strong>Cost.</strong> You pay for input tokens on every turn. A 100K-token context replayed across a 20-turn conversation is 2M input tokens billed for the same material. Context is usually the most expensive resource an agent burns; prompt caching softens this for stable prefixes but does not eliminate it.</li>
-      <li><strong>Latency.</strong> More input tokens means more compute before the first output token. Large contexts add seconds of time-to-first-token.</li>
-      <li><strong>Quality — "lost in the middle."</strong> Models attend most reliably to the start and end of context; information buried in the middle of a long context is recalled less reliably. Newer models mitigate but do not erase this. More context can therefore reduce answer quality even when it technically fits.</li>
+      <li><strong>Cost is a step, not a slope.</strong> Input is billed on every turn, so a 100K-token context replayed over 20 turns is 2M input tokens charged for the same material. On vendors that still tier long-context pricing, crossing a per-request threshold applies the higher rate to <em>every</em> token in the request — a run that grows a couple of per cent can cost twice as much. <a class="xref" href="/operations/economics-roi/long-context-price-tiers">The price cliff above the context threshold</a> works the arithmetic, including the trap where the cached prefix you added to save money is what pushes you over.</li>
+      <li><strong>Quality falls off well before the ceiling.</strong> Models attend most reliably to the start and end of a long context. Measured against RULER and NoLiMa, effective usable context runs around half the advertised ceiling past 200K — the honest planning number, and 30 to 60 points away from the marketing one. <a class="xref" href="/deep-dives/memory-and-context/long-context-effective-vs-advertised">Effective versus advertised context</a> has the benchmarks.</li>
+      <li><strong>Latency scales with input.</strong> More input means more compute before the first output token. Large contexts add seconds of time-to-first-token, and <a class="xref" href="/concepts/prompt-caching">prompt caching</a> is the only thing that reliably takes that back.</li>
     </ul>
 
-    <p>The maximum window size is a ceiling, not a target. Effective context — the amount the model actually uses well — is smaller than the nominal limit.</p>
+    <p>Taken together: the ceiling is a ceiling, 150,000 is where the platform starts editing, and roughly half the ceiling is where the model stops reading carefully. The binding constraint is whichever of those three you reach first, and for most agents it is not the one printed on the model card.</p>
   </div>
 
   <div class="step">
@@ -68,17 +102,15 @@
 
     <p>Treat context like memory in an embedded system: scarce, deliberately allocated, reclaimed when stale.</p>
     <ul>
-      <li><strong>Retrieve, do not dump.</strong> Instead of pasting a whole 80-page manual, retrieve the few relevant chunks per query. This is exactly the motivation for RAG, covered next.</li>
-      <li><strong>Summarize history.</strong> Replace 30 old turns with a compact running summary. Pay tokens for the gist, not the transcript.</li>
-      <li><strong>Position deliberately.</strong> Put the system contract and the most important documents at the boundaries; restate any non-negotiable instruction immediately before generation, where recency weighting is strongest.</li>
-      <li><strong>Reserve output room.</strong> Decide the answer's max size first, subtract it from the window, and only then fill the rest with input. Do not discover the deficit via a truncated reply.</li>
-      <li><strong>Isolate sub-tasks.</strong> A focused sub-agent with a clean, minimal window often outperforms one carrying an enormous accumulated history — less to attend to, less to get lost in.</li>
+      <li><strong>Retrieve, do not dump.</strong> Fetch the few relevant chunks per query rather than pasting the whole manual. This is the entire motivation for <a class="xref" href="/concepts/what-is-rag">retrieval</a>, and the discipline around it is <a class="xref" href="/concepts/context-engineering">context engineering</a>.</li>
+      <li><strong>Decide who summarises.</strong> You can compact in your own code, where you can log and test the summary, or let the platform do it on a trigger. Both are defensible; having both run is not. Pick one and know its threshold.</li>
+      <li><strong>Protect the tool results that matter.</strong> If you use automatic clearing, <code class="inline">exclude_tools</code> is where you declare which outputs are load-bearing. A tool whose result is the agent's only record of an action it already took should never be clearable — see <a class="xref" href="/deep-dives/memory-and-context/remembering-what-failed">remembering what failed</a>.</li>
+      <li><strong>Reserve output room.</strong> Decide the answer's maximum size first, subtract it, and only then fill the rest with input. Do not discover the deficit as a truncated reply.</li>
+      <li><strong>Isolate sub-tasks.</strong> A focused <a class="xref" href="/concepts/subagents">sub-agent</a> with a clean, minimal window often beats one carrying an enormous accumulated history — less to attend to, less to lose in the middle.</li>
     </ul>
-  </div>
 
-  <div class="deliverable">
-    <div class="tag">Takeaway</div>
-    <h3>Deliverable</h3>
-    <p>You see the context window as one finite token budget shared by system prompt, history, retrieved content, tools, the question, and the answer. You count tokens rather than guess from words. You can name the three limit failures — hard rejection, output truncation, silent eviction — and you fear the silent one most. You know a large window is bounded by cost, latency, and lost-in-the-middle, so effective context is smaller than the headline number. And you manage the budget actively: retrieve instead of dump, summarize history, position by importance, and reserve room for the reply.</p>
+    <div class="callout tip">
+      <p>Do one thing this week: take a real production transcript at its longest, run it through your provider's token-counting endpoint, and write down three numbers — total tokens, the share of them that is system prompt plus tool definitions, and your compaction trigger. Most teams discover that their fixed overhead is a quarter of every request and that they are crossing a summarisation threshold they did not know existed, several turns before anything they would call "long". Neither finding requires a bigger window to fix, and both are invisible from the model card.</p>
+    </div>
   </div>
 </section>

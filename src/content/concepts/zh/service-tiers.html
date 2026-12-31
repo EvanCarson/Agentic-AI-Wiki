@@ -1,0 +1,74 @@
+<section class="phase">
+  <div class="phase-num">E29</div>
+  <div class="week">概念 · AI 生态</div>
+  <h2>服务层级：你要的那条队，和你真正排上的那条。</h2>
+  <p class="goal">你没法从自己的请求里读出自己的服务层级，因为在两家主要 API 上，「允许你发送的取值」和「你会收到的取值」取自两套不同的词表——Anthropic 收 <code class="inline">auto</code> 或 <code class="inline">standard_only</code>，答以 <code class="inline">standard</code>、<code class="inline">priority</code> 或 <code class="inline">batch</code>，而这三个词你一个都发不出去。服务层级是你表达的一个偏好，和响应报告的一个事实；于是每一块按「你请求的层级」分组的成本与延迟看板，分的都是一个意图。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>层级买到的是准入，不是速度。</h3>
+
+    <p>多数人带着的直觉是：高级层级会让模型想得更快。并不会。模型、权重和每秒 token 数都一样；变的是容量被抢占时你在队列里的位置。服务层级是一项准入控制设置，而准入控制只在「有东西需要被放行过去」时才有意义。</p>
+
+    <p>这带来一个让团队在第一次容量事故时才发现的后果：优先层级在一个清闲的下午什么都量不出来，在周一早晨却决定一切。如果你在一个空闲端点上拿各层级互相跑基准，你量到的是噪声，并会断定这笔溢价是骗局。层级挪动的那个数字不是中位数——而是远端的尾部，在那些你本来就要被呼叫的日子里。请按<a class="xref" href="/zh/operations/evaluation-and-observability/measuring-agent-latency">度量智能体延迟</a>所坚持的方式来量：看分位数、在争用期间量，否则就别量。</p>
+
+    <div class="callout">
+      <p>层级与<a class="xref" href="/zh/operations/agentops/rate-limits-and-provider-capacity">速率限制</a>是两套不同的机制，却常被混为一谈。速率限制说的是你可以发多少请求；层级说的是在提供方容量不够时，你已经发出去的那些请求会遭遇什么。抬高其中一个并不会抬高另一个，而一个 429 并不能证明你需要更好的层级。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>请求的词表与响应的词表对不上。</h3>
+
+    <p>这才是把代码弄坏的那部分。在 <code class="inline">anthropic</code> Python SDK 2.25.0 里，出去的那个字段与回来的那个字段，其类型取自两个互不相交的集合：</p>
+
+<pre class="standalone"><span class="c-cm"># What you may SEND  (message_create_params.py)</span>
+service_tier: Literal[<span class="c-st">"auto"</span>, <span class="c-st">"standard_only"</span>]
+
+<span class="c-cm"># What you may RECEIVE  (usage.py)</span>
+service_tier: Optional[Literal[<span class="c-st">"standard"</span>, <span class="c-st">"priority"</span>, <span class="c-st">"batch"</span>]]</pre>
+
+    <p>没有任何一个取值同时出现在两行上。把这两个 Literal 放在一起读，设计意图就清楚了，而且略微反直觉：<strong>你没法申请 priority。</strong><code class="inline">auto</code> 的意思是「我若有优先容量就用，否则走标准」；<code class="inline">standard_only</code> 的意思是「别把我的优先容量花在这次请求上」。请求字段提供的唯一选择，是要不要<em>谢绝</em>那条高级队列。你究竟在不在那条队里，是在别处由你买下的一份承诺额度决定的，事后在 <code class="inline">usage</code> 里报告给你。</p>
+
+    <p><code class="inline">batch</code> 更怪：它是一个你收得到、却压根没办法发出去的取值，因为它描述的是「经由异步 Batches 通路而非同步通路到达」的请求。于是任何「把响应里的层级原样转回下一次请求」的函数，都会在一个由 API 自己产出的取值上抛错。</p>
+
+    <p>OpenAI 把同一个想法摆成了另一种样子，而落点相同。<code class="inline">openai</code> Python SDK 3.77.0 接受六个取值——<code class="inline">auto</code>、<code class="inline">default</code>、<code class="inline">flex</code>、<code class="inline">scale</code>、<code class="inline">priority</code>、<code class="inline">fast</code>——其中 <code class="inline">auto</code> 听从 Project 设置里配置的层级；而这个参数自己的文档直说：当你设了它，「响应体中会包含基于实际服务该请求的处理模式得出的 <code class="inline">service_tier</code> 取值。这个响应取值可能与参数中设置的取值不同。」</p>
+
+    <div class="callout warn">
+      <p>请把请求字段当作建议，把响应字段当作记录。如果你的用量管线按请求日志里的层级来给花费或延迟分组，那它分的是你当初期望的东西。请按响应报告的层级来 join——正如<a class="xref" href="/zh/operations/economics-roi/cost-attribution">成本归因</a>所指出的，那也正是计费 API 允许你分组的那个维度。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>速度是第二条轴——在一家 API 上是，在另一家上却是同一个字段。</h3>
+
+    <p>Anthropic 把这两件事分开了。在 <code class="inline">service_tier</code> 旁边另有一个独立的 <code class="inline">speed</code> 参数，取 <code class="inline">standard</code> 或 <code class="inline">fast</code>，文档说它启用「高输出 token/秒的推理」，而有些模型需要先带上 <code class="inline">fast-mode-2026-02-01</code> 这个 beta 头才肯接受它。它也像层级那样回显在 <code class="inline">usage.speed</code> 里。两个旋钮：走哪条队，以及开始被服务之后生成跑多快。</p>
+
+    <p>OpenAI 把两者塞进了同一个字段，并把这次撞车写进了文档：设 <code class="inline">service_tier=fast</code> 就是选用 Fast 模式，而「无论你在请求里写的是 <code class="inline">fast</code> 还是 <code class="inline">priority</code>，响应都会显示 <code class="inline">service_tier=priority</code>。」两个不同的请求，一个无从分辨的回答。</p>
+
+    <p>于是可移植性这个问题有一个不太愉快的答案。「让这次请求更快」在一家提供方那里是两项独立设置，在另一家那里是一项被重载的设置，而那项被重载的设置还刻意抹掉了你究竟选了两者中的哪一个。任何跨多家提供方的抽象层——见 <a class="xref" href="/zh/concepts/ai-gateways">AI 网关</a>与<a class="xref" href="/zh/concepts/model-routing">模型路由</a>——在这里都必须挑一种有损的映射，而且这份损失并不对称：你可以把一个字段铺开成两个，却没法从一个写着 <code class="inline">priority</code> 的响应里还原出 <code class="inline">fast</code>。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>选层级，就是在选你更情愿承受哪一种失败。</h3>
+
+    <p>每个层级都是同一笔取舍上的一个位置，这样命名之后，选择就变得容易了。你要决定的是：一个提供方无法立刻服务的请求，应该遭遇什么。</p>
+
+    <ul>
+      <li><strong>高级／优先。</strong>它应该排在前面，而你已经为这份权利预先付过钱。值得用在有人正在等的交互通路上，以及那个会把身后一切都堵住的<a class="xref" href="/zh/concepts/human-in-the-loop">审批步骤</a>上。它通常是作为一份承诺额度买下的，而不是按请求买——见<a class="xref" href="/zh/operations/economics-roi/provisioned-throughput-and-commitments">预置吞吐与承诺用量</a>。</li>
+      <li><strong>标准。</strong>它应该走普通队列。这是几乎一切的正确默认，包括大多数智能体循环步骤——因为用户已经在等其中十步了，而第十一步并不是延迟的所在。</li>
+      <li><strong>弹性／折扣。</strong>它可以等，而且正因为它可以等所以更便宜。适合评测运行、回填，以及任何按时间表而不是按人来跑的东西。</li>
+      <li><strong>批处理。</strong>它可以等上几个钟头，换来大约一半的价格。与其说是一个你去选的层级，不如说是一个你去投递的不同端点——见<a class="xref" href="/zh/concepts/batch-and-async-inference">批处理与异步推理</a>。</li>
+      <li><strong>仅标准。</strong>它<em>不</em>应该去消耗你正留给交互通路的那份优先容量。这是被低估的那一个：在一家「优先容量是有限池子」的提供方那里，每一个悄悄从池子里喝水的后台任务，都是在给某个人正盯着的请求制造一次延迟回退。</li>
+    </ul>
+
+    <p>最后这一条，正是 <code class="inline">standard_only</code> 之所以成为「请求字段唯一真正能断言的东西」的原因，也是这项设置该放在跑批任务与<a class="xref" href="/zh/operations/agentops/scheduled-and-triggered-agents">定时与触发式智能体</a>的代码里、而不是放在一份全局客户端配置里的原因。一份承诺额度是共享资源；而一支智能体机队会把它耗光，并且从不报告自己干了这件事。</p>
+
+    <div class="callout tip">
+      <p>记录响应里的层级，而不是请求里的层级，并对两者的不一致告警。一行遥测——报告为 <code class="inline">priority</code> 的响应数，与带 <code class="inline">auto</code> 发出的请求数之比——会告诉你一件别的指标都说不出的事：你付钱买下的那份容量到底有没有真的被用上，以及它从什么时候开始见底。团队发现「自己的承诺额度被一次夜间回填耗光了」的方式只有一种，就是看这个比值，而绝不会是看账单——账单一个月后才来，而且中位数纹丝不动。</p>
+    </div>
+  </div>
+</section>
