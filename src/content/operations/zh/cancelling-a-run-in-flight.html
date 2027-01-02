@@ -1,0 +1,130 @@
+<section class="phase">
+  <div class="phase-num">O46</div>
+  <div class="week">运维 · AgentOps：部署与运营</div>
+  <h2>取消一次正在进行的运行。</h2>
+  <p class="goal">按下「停止」，你买到的恰好只有一样东西——那些还没被生成出来的 token。它撤不回智能体四秒钟前已经发出的邮件，也未必真能传到厂商那里，而在流式场景下它通常还会丢掉用量记录，于是被你取消的那些运行，正是你的成本台账少报的那些。把取消路径当成一条独立的代码路径来建，并为它单独写测试——因为在 2026-07-28 的 MCP 修订版之下，一次不稳的网络和一次有意的「停止」，抵达你服务器时已经是同一个事件。</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>有三件不同的事都被叫作「取消」。</h3>
+
+    <p>几乎所有关于取消的争论，都是两个人用同一个词指代不同的保证。把它们分开一次，本页其余部分就只剩机械工作了。</p>
+
+    <ul>
+      <li><strong>停止生成。</strong>此刻之后不再产出 token。这是「停止」按钮唯一能可靠兑现的一项，而且还要看那次中止是否真的传到了厂商——见第 2 步。</li>
+      <li><strong>停止动作。</strong>不再有后续的工具调用、不再有后续的写入。它与上一条不同，因为模型的流被切断时，智能体循环里可能已经有一次工具调用在途；杀掉那条流，并不会召回你的工具处理器已经发出的那个 HTTP 请求。</li>
+      <li><strong>撤销已经发生的事。</strong>这根本不是取消。这叫补偿，它要求每一个正向操作都配一个反向操作，而且没有哪个运行时会白送给你。<a class="xref" href="/zh/operations/agentops/repairing-agent-side-effects">修复智能体的副作用</a>才是讲这件事的那一页，而它之所以长，是因为这个问题本来就难。</li>
+    </ul>
+
+    <p>运营上的错误，是把第三件事卖给用户，交付的却是第一件。界面上的「停止」按钮读起来就是撤销——人们恰恰在意识到智能体理解错了的那一刻去按它，而且他们按它，<em>正是</em>因为希望那些后果不要发生。如果你的智能体能够发送、付款、部署或删除，诚实的设计要么是在不可逆那一步之前加一道确认闸门，要么就明明白白地写清「停止」够得着什么、够不着什么。<a class="xref" href="/zh/playbooks/agent-ux-and-human-interaction/undo-and-reversibility">撤销与可逆性</a>讲这份承诺在界面一侧的样子；下文讲的是这份承诺在底下要你付出什么。</p>
+
+    <div class="callout">
+      <p>把你今天的「停止」按钮究竟兑现了三者中的哪一个写下来，然后拿一条真实轨迹去核对这个说法。常见的结论是：「停止」关掉了浏览器到你服务器的那条连接，你的服务器不再往浏览器写字节，而这条链路上别的任何环节都不知道发生过任何事。那不是取消；那是静音。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>关掉套接字就是你通知厂商的方式——而用量事件最后才到。</h3>
+
+    <p>对一次流式补全来说，你手上能用的取消原语基本就是连接本身：你中止请求，TCP 连接关闭，厂商停止生成。这是管用的，但有两个后果，要花掉真金白银和真实的可观测性。</p>
+
+    <p>第一，那次中止必须一路传到底。一套典型的智能体部署有三跳——浏览器到你的服务器、你的服务器到网关、网关到厂商——而一次取消会停在第一个不往下传它的那一跳上。最经典的形态是：服务器发现客户端走了，于是不再往响应里写，却把自己的上游请求留着跑到结束，按全额计费，产出的东西丢掉。这条路径上每一个框架和代理都要逐个去查；这不是一个你可以默认成立的性质。</p>
+
+    <p>第二点没那么显眼：<strong>流式 API 是在最后一个事件里上报 token 用量的。</strong>Anthropic 把输出计数放在收尾的 <code class="inline">message_delta</code> 里；OpenAI 兼容端点只有在你设了 <code class="inline">stream_options.include_usage</code> 时才会发出用量分片。在结束之前中止，那个事件就永远不会到，于是这次花了钱的请求落进你的遥测时，挂着的 token 数是零。拿一个说得通的形状算笔账：</p>
+
+<pre class="standalone"><span class="c-cm"># Assume: 8k-token prompt, user presses Stop ~600 output tokens in,</span>
+<span class="c-cm"># on 12% of runs. 50,000 runs/month. Prices are illustrative.</span>
+
+in  8,000 tok x 50,000          = 400.0M input tokens   <span class="c-cm"># billed, always</span>
+out   600 tok x  6,000 cancelled =   3.6M output tokens <span class="c-cm"># billed</span>
+                                                        <span class="c-cm"># logged: 0</span>
+
+<span class="c-cm"># Your dashboard's output-token total is short by 3.6M/month, and</span>
+<span class="c-cm"># the gap is invisible because it is a MISSING row, not a wrong one.</span>
+<span class="c-cm"># Reconciling against the provider's invoice is the only way to see it.</span></pre>
+
+    <p>所以补救办法是两条纪律，而不是一项功能。把中止信号逐跳传下去，并用一个测试断言它——一个活得比客户端还久的请求是 bug，不是收尾细节。而当用量事件没有到达时，记一个估算值，而不是什么都不记：输入 token 你本来就精确知道，输出 token 你可以从已收到的那些 delta 里数出来。一个被标注为估算的估算值是可对账的；一个悄无声息的零，是<a class="xref" href="/zh/operations/economics-roi/cost-attribution">成本归因</a>里一个永久的窟窿。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>在 MCP 2026-07-28 之下，断连<em>就是</em>取消。</h3>
+
+    <p>正是这处改动，让取消从一个客户端细节变成了一个运维课题，而它很容易被淹没在「这一版变成无状态」这个更大的故事里。三处相关的删除是一起落地的：</p>
+
+    <ul>
+      <li>SSE 的可续传没了——<code class="inline">Last-Event-ID</code> 头与事件 ID 都被移除，于是一条断掉的流会丢掉在途的那个请求，客户端要用一个新的 request ID 重试。</li>
+      <li>关闭那条流现在即取消该请求，并且服务器 MUST 把客户端断连当作取消来处理。</li>
+      <li><code class="inline">ping</code> 被移除，于是协议层不再有任何存活探测，可以把「慢的对端」和「没了的对端」区分开。</li>
+    </ul>
+
+    <p>把这三条合起来，你这套栈的服务器一侧就再也分不清：一次有意的「停止」、一个负载均衡器掐掉了一条空闲连接、一次 Wi-Fi 切换，还是一次部署中 pod 的轮换。它们是同一个事件：流关了，所以取消。旧世界对「意外」这一种是有答案的——重连、从上一个事件 ID 续播、接着走——而那个答案是被刻意删掉的，因为正是那套可续传机制，当初让传输层有了状态。<a class="xref" href="/zh/deep-dives/mcp/mcp-revision-2026-07-28">2026-07-28 那篇</a>列了完整的删除清单；<a class="xref" href="/zh/deep-dives/mcp/mcp-streamable-http-deep-dive">Streamable HTTP 深入解析</a>讲传输层的机理。</p>
+
+    <div class="callout warn">
+      <p>运营上的后果很具体：<strong>你部署在客户端与 MCP 服务器之间的任何东西，如今都是一个取消源。</strong>一个比你最长的工具调用还短的空闲连接超时，会悄悄取消掉长耗时的工作。把这条路径上每一个代理、入口网关和服务网格上的那个值都查一遍，并把它设得高于你最慢的正当工具——而不是高于中位数。一次在调用中途轮换 pod 的部署会在更糟的时刻做同样的事；<a class="xref" href="/zh/operations/agentops/long-lived-sessions-and-deploys">长生命周期会话与部署</a>是讲那一半的那页。</p>
+    </div>
+
+    <p>正确的心智修正是：流断掉之后的重试是一次<em>新请求</em>，不是一次续传。它拿到新的 request ID，它重发按请求携带的 <code class="inline">_meta</code>，而且——关键是——服务器没有任何义务记得第一次尝试发生过。这就引到了真正会疼的那部分。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>那个已经提交了的工具调用。</h3>
+
+    <p>一次被取消的运行，不是一次什么都没做的运行。它是一次停在任意位置上的运行，而那个任意位置，常常恰好落在一次写入之后。会酿成事故的序列长这样，而且这些时间都是再平常不过的：</p>
+
+<pre class="trace"><span class="c-out">t+0.0s   model emits tool_call: create_refund(order=8841, amount=240.00)
+t+0.1s   handler POSTs to the payments API
+t+0.4s   payments API commits the refund          <span class="c-cm">← the money moved</span>
+t+0.6s   client disconnects (Stop, or a timeout)
+t+0.6s   server treats disconnect as cancellation
+t+0.6s   handler's response is discarded; no tool_result is ever written
+t+0.9s   client retries with a new request ID
+t+1.0s   model, seeing no result, emits create_refund AGAIN</span></pre>
+
+    <p>那里能看到两处各自独立的缺陷。退款发生了，而轨迹说它没发生，因为本该记下它的那条 <code class="inline">tool_result</code> 连同连接一起被丢掉了。然后重试把它做重了，因为模型的上下文里有一次没有结果的调用，而那恰恰是最招来第二次尝试的状态。<a class="xref" href="/zh/concepts/retry-amplification">重试放大</a>讲的是一般情形；这是它最廉价的一个实例。</p>
+
+    <p>缓解手段都不光鲜，而它们就是全部的活：</p>
+
+    <ul>
+      <li><strong>幂等键要从调用本身派生，而不是从这次尝试派生。</strong>把工具名和参数哈希一下，作为下游的幂等键传过去，重复的那笔退款就变成一次空操作，并返回第一次的结果。这是本页价值最高的一处改动。<a class="xref" href="/zh/operations/agentops/idempotency-and-retries">幂等性与重试</a>有键设计的细节。</li>
+      <li><strong>先写意图，再做动作。</strong>在那个对外请求发出之前，先把「即将以这些参数调用 create_refund」持久化进你自己的存储，动作完成后再标记为已结清。这样一次被取消的运行会留下一行记录，说明曾经尝试过什么——这就是「一次对账查询」与「一场考古发掘」之间的差别。</li>
+      <li><strong>让处理器跑完。</strong>一次已经开始非幂等写入的工具调用，即使调用方已经走了，也应当跑到结束并记下它的结果。取消应当阻止的是<em>下一次</em>调用，而不是把当前这次半途丢弃——半途丢弃，正是你如何得到「有已提交的动作，却没有任何记录」。</li>
+      <li><strong>把读的取消和写的取消分开。</strong>取消一次搜索是免费的，而且应当是瞬时的。取消一笔支付则根本不是取消。照此给你的工具打上标注，让运行时对这两类区别对待；<a class="xref" href="/zh/deep-dives/tool-capability-design/tool-annotations-and-trust">工具标注与信任</a>才是这类元数据该待的地方。</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>把取消路径当成一条路径来建，并配上测试。</h3>
+
+    <p>取消会在生产环境里出问题，是因为它在开发阶段几乎从不被走到。顺利路径每天被 CI 测上几百遍；取消路径要等一位客户按下「停止」才被测一次。四个测试就能补上大部分缺口，而且写起来很便宜：</p>
+
+    <ul>
+      <li><strong>流中途中止，断言上游停了。</strong>在第一个 delta 之后取消一次补全，并断言发往厂商的那个请求确实被中止了——用 mock、用代理日志，或者用「上游没有返回一个完整长度的响应」来判断。这正是能抓住「是静音不是取消」那个 bug 的测试。</li>
+      <li><strong>工具调用中途中止，断言恰好一次。</strong>在一次非幂等工具调用在途时取消，然后重放这次运行，并断言下游动作只发生了一次。没有幂等键的话这个测试会立刻失败——而这正是它的意义。</li>
+      <li><strong>中止之后，断言用量被记下了。</strong>取消一次运行，并断言你的遥测记下了非零的输入与输出 token。零就是失败。</li>
+      <li><strong>让连接因空闲超时而断开，断言行为与「停止」一致。</strong>既然协议现在把二者等同了，你的系统也该如此；这里的任何分歧都是一个只会在高负载下现形的 bug。</li>
+    </ul>
+
+    <p>注意这份清单里刻意缺了什么：一个「取消要快」的测试。速度不是要紧的那个性质。一次耗时 400 毫秒、但留下一致台账的取消，严格优于一次耗时 20 毫秒、却弄丢一条退款记录的取消；而在这两者里优化错了那一个，正是团队最终栽进第 4 步那种故障的方式。</p>
+
+    <p>作用范围也要紧。取消一次模型调用是函数级的事；取消一次已经扇出到子智能体的运行则是另一个问题，因为每个子代都握着自己在途的工作和自己的预算。<a class="xref" href="/zh/deep-dives/multi-agent-systems/terminating-a-multi-agent-run">终止一次多智能体运行</a>讲传播规则，而它与「平台级停机」的区别则在<a class="xref" href="/zh/operations/agentops/kill-switches">急停开关</a>那页——急停开关是对整个部署的策略控制，而这里讲的一切，都只是某一次运行请求别人别管它。</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>取消率是一个产品信号，不只是一项运维指标。</h3>
+
+    <p>机理理顺之后，这个数字本身就有用了。一次被人按停的运行，是一次正在出错、而且人比你的评测更早看出它在出错的运行——这让取消率成为现有最廉价的生产质量信号之一，而且它不需要任何标注。</p>
+
+    <p>对每一次被取消的运行记三样东西：它是<strong>什么时候</strong>被停的（token 偏移量与墙上时钟）、那一刻<strong>智能体在做什么</strong>（哪个工具、哪一步），以及<strong>用户接下来做了什么</strong>（改写、原样重试、放弃）。这几组分布回答的是不同的问题。聚在头一秒内的取消，是延迟或意图问题——用户看了第一句就知道它读错了自己，那是提示词或路由要修。聚在某一个工具周围的取消，说明那个工具慢、错，或者吓人。取消之后原样重试，意味着用户认为这套系统是不稳，而不是不对，而那通常是一个归你管的超时。</p>
+
+    <p>把第一类喂给<a class="xref" href="/zh/operations/evaluation-and-observability/production-feedback-signals">生产反馈信号</a>，把聚在工具上的那些喂给你的<a class="xref" href="/zh/operations/evaluation-and-observability/failure-taxonomy-and-triage">故障分类法</a>。成本那一侧归<a class="xref" href="/zh/operations/agentops/timeouts-and-deadline-budgets">截止预算</a>管，因为一个截止时间不过是一次你提前排好期的取消——而且两者应当共用同一套实现，因为一套为「用户停了它」和「时钟停了它」各写一份代码的系统，会拥有两套 bug。</p>
+
+    <div class="callout tip">
+      <p>今天就从一条轨迹开始。挑一次你的用户昨天取消掉的运行，端到端跟一遍：发往厂商的那个请求真的中止了吗，轨迹里有没有记下任何 token，以及每一次已经开始的工具调用是不是也记下了结果？多数团队会发现这三项里至少有一项是错的，而最便宜的修法几乎总是同一个——从工具调用的名字与参数派生出一个幂等键，并把它一路穿到每一次下游写入。在你动界面之前先做这件事，因为正是这处改动，让「停止」变得可以放心去按。</p>
+    </div>
+  </div>
+</section>

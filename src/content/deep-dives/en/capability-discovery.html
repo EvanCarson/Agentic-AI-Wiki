@@ -2,15 +2,17 @@
   <div class="phase-num">P6</div>
   <div class="week">Deep Dive · Protocols &amp; Interop</div>
   <h2>Capability discovery and negotiation: knowing what a peer can do at runtime.</h2>
-  <p class="goal">Hard-coding what a tool or agent can do binds you to build time and breaks on every change. Mature interop protocols make capabilities discoverable and version-negotiated at connection time. This essay generalises the discovery pattern, why version negotiation is non-optional, and why discovery and trust are separate concerns.</p>
+  <p class="goal">Discovery used to be an event you performed once per connection; as of the 2026-07-28 MCP revision it is a document you cache, and the protocol hands you a freshness hint where it used to hand you an agreement. That swap is why "what my agent thinks the server can do" and "what the server can do" are now two different facts with a documented divergence window — and why a mis-scoped cache on a shared gateway leaks one tenant's tool list into another tenant's prompt.</p>
 
   <div class="step">
     <div class="step-num">STEP 1</div>
     <h3>The cost of build-time capability knowledge.</h3>
 
-    <p>The naive way to integrate is to encode a peer's capabilities into the client: this server has these three tools with these schemas; this agent accepts this request shape. It works until the first change. Add a tool, rename a parameter, deprecate a skill — every client that hard-coded the old assumption is now wrong, and nothing told it. With the M+N graph from the interop-problem essay, "nothing told it" multiplies across every client of every changed server.</p>
+    <p>The naive way to integrate is to encode a peer's capabilities into the client: this server has these three tools with these schemas; this agent accepts this request shape. It works until the first change. Add a tool, rename a parameter, deprecate a skill — every client that hard-coded the old assumption is now wrong, and nothing told it. With the M+N graph from the <a class="xref" href="/deep-dives/protocols-and-interop/interop-problem">interop-problem</a> essay, "nothing told it" multiplies across every client of every changed server.</p>
 
-    <p>Runtime discovery inverts this. The client does not assume; it <em>asks</em>. Capabilities become data fetched at connection time, not constants compiled into the caller. A server can grow new tools and conformant clients pick them up without redeployment, because the client's behaviour is driven by what discovery returned, not by what its author believed when they wrote it.</p>
+    <p>Runtime discovery inverts this. The client does not assume; it <em>asks</em>. Capabilities become data fetched at run time, not constants compiled into the caller. A server can grow new tools and conformant clients pick them up without redeployment, because the client's behaviour is driven by what discovery returned, not by what its author believed when they wrote it.</p>
+
+    <p>That much has been true since the first tool-calling protocols. What changed in 2026 is the <em>lifetime</em> of the answer, and everything expensive in this essay follows from that one change.</p>
   </div>
 
   <div class="step">
@@ -19,55 +21,114 @@
 
     <p>Across the protocols in this track the discovery move is the same three steps, with different spellings:</p>
     <ul>
-      <li><strong>Announce.</strong> Each side states who it is and the broad capability classes it supports. MCP: the <code class="inline">initialize</code> capabilities object. A2A: the <strong><a class="xref" href="/deep-dives/protocols-and-interop/agent-cards-and-discovery">Agent Card</a></strong>. Tool calling: the declared tools array sent with each request.</li>
+      <li><strong>Announce.</strong> Each side states who it is and the broad capability classes it supports. MCP as of 2026-07-28: the <code class="inline">server/discover</code> RPC, which every server MUST implement. A2A: the <strong><a class="xref" href="/deep-dives/protocols-and-interop/agent-cards-and-discovery">Agent Card</a></strong>. Plain tool calling: the declared tools array sent with each request.</li>
       <li><strong>Enumerate.</strong> The client lists concrete capabilities. MCP: <code class="inline">tools/list</code>, <code class="inline">resources/list</code>, <code class="inline">prompts/list</code>. A2A: the <code class="inline">skills</code> array in the card.</li>
       <li><strong>Bind.</strong> The client uses a capability by name with arguments shaped by the schema discovery returned — <code class="inline">tools/call</code>, <code class="inline">message/send</code>.</li>
     </ul>
 
-<pre class="trace"><span class="c-out">announce   ── who am I, what classes do I support ──>
+<pre class="trace"><span class="c-out">announce   ── who am I, which versions and classes do I support ──>
 enumerate  ── list the concrete tools/skills/resources ──>
 bind       ── call one by name, args per its schema ──>
-(re-enumerate on a listChanged notification)</span></pre>
+(and now: cache the answer until ttlMs expires)</span></pre>
 
     <p>The crucial property is that <em>enumerate</em> returns schemas, not just names. Discovery yields enough to construct a valid call without prior knowledge: the tool's name, its description, and its input JSON Schema. That is what makes a client generic — it can present and invoke a tool it has never seen because the description is machine- and model-readable.</p>
 
     <div class="callout">
-      <p>Discovery and the model are coupled. The descriptions returned by <code class="inline">tools/list</code> or carried in an Agent Card skill are not only for the client's UI — they are fed to the model so it can decide whether and how to use the capability. Discovery metadata is prompt material, which is why the tool-calling-standards essay calls <code class="inline">description</code> the highest-leverage field.</p>
+      <p>Discovery and the model are coupled. The descriptions returned by <code class="inline">tools/list</code> or carried in an Agent Card skill are not only for the client's UI — they are fed to the model so it can decide whether and how to use the capability. <strong>Discovery metadata is prompt material.</strong> Hold onto that sentence; STEP 5 turns it from a design note into a security boundary.</p>
     </div>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 3</div>
-    <h3>Version negotiation is not optional.</h3>
+    <h3>The handshake is gone; the agreement is billed per request.</h3>
 
-    <p>The instant <em>M</em> clients and <em>N</em> servers share an interface, that interface must change without a synchronized upgrade. There is no flag day across an open ecosystem. So discovery is paired with negotiation: both sides exchange a protocol version and a capability set, and each must degrade gracefully when the other does not support something.</p>
+    <p>Until the 2025-11-25 revision, MCP negotiated the way most session protocols do: an <code class="inline">initialize</code> request exchanged protocol versions and capability objects, <code class="inline">notifications/initialized</code> acknowledged it, and everything after that inherited the result. One round trip per connection, amortised over thousands of calls.</p>
 
-<pre class="standalone"><span class="c-cm"># Negotiation: agree a version, advertise optional features</span>
-<span class="c-cm"># client →</span> {<span class="c-st">"protocolVersion"</span>: <span class="c-st">"2025-06-18"</span>,
-              <span class="c-st">"capabilities"</span>: {<span class="c-st">"sampling"</span>: {}}}
-<span class="c-cm"># server →</span> {<span class="c-st">"protocolVersion"</span>: <span class="c-st">"2025-06-18"</span>,
-              <span class="c-st">"capabilities"</span>: {<span class="c-st">"tools"</span>: {<span class="c-st">"listChanged"</span>: <span class="c-kw">true</span>},
-                               <span class="c-st">"resources"</span>: {}}}
-<span class="c-cm"># Outcome: tools + resources usable; prompts absent;</span>
-<span class="c-cm"># client must NOT call prompts/* — it was never offered.</span></pre>
+    <p>The 2026-07-28 revision deleted it. There is no <code class="inline">initialize</code>, no <code class="inline">notifications/initialized</code>, and no protocol-level session; any code still sending that handshake is not talking to an older server, it is malformed. What replaced it is not a smaller handshake — it is the same agreement, restated on every single request, in <code class="inline">params._meta</code> under reverse-DNS keys:</p>
 
-    <p>Two disciplines follow directly. <strong>Feature-test, do not version-sniff:</strong> branch on "did the peer advertise <code class="inline">listChanged</code>?", not on "is the version &ge; X?" — capability flags are designed for exactly this and survive future versions. <strong>Treat the unadvertised as absent:</strong> if a capability was not announced, calling it is a protocol violation; degrade or refuse, never assume. This is what lets the M+N graph upgrade one node at a time instead of all at once.</p>
+<pre class="standalone"><span class="c-cm"># 2026-07-28: the negotiation, per request. Two keys are REQUIRED.</span>
+<span class="c-cm"># client →</span> {<span class="c-st">"method"</span>: <span class="c-st">"tools/call"</span>,
+              <span class="c-st">"params"</span>: {<span class="c-st">"name"</span>: <span class="c-st">"search_issues"</span>,
+                         <span class="c-st">"arguments"</span>: {...},
+                         <span class="c-st">"_meta"</span>: {
+   <span class="c-st">"io.modelcontextprotocol/protocolVersion"</span>:   <span class="c-st">"2026-07-28"</span>,
+   <span class="c-st">"io.modelcontextprotocol/clientCapabilities"</span>: {<span class="c-st">"elicitation"</span>: {}}}}}
 
-    <p>A2A reflects the same principle in the Agent Card: a <code class="inline">capabilities</code> block (for example <code class="inline">streaming</code>, <code class="inline">pushNotifications</code>) tells the caller which interaction modes are available <em>before</em> it commits to a request shape, so it can choose a synchronous call against a peer that does not stream.</p>
+<span class="c-cm"># Omit either one and the request is not "legacy", it is invalid:</span>
+<span class="c-err">-32602</span>  Invalid params           <span class="c-cm"># + HTTP 400</span>
+<span class="c-err">-32021</span>  MissingRequiredClient…   <span class="c-cm"># server needed an undeclared capability</span>
+<span class="c-err">-32020</span>  HeaderMismatch           <span class="c-cm"># MCP-Protocol-Version header ≠ _meta value</span></pre>
+
+    <p>Two disciplines from the handshake era survive, and both change scope. <strong>Feature-test, do not version-sniff</strong> still holds — branch on "did the peer advertise <code class="inline">listChanged</code>?", not on "is the version &ge; X?" — but the test now runs per request rather than once per connection, because the declaration arrives per request. <strong>Treat the unadvertised as absent</strong> is now enforced rather than merely advised: a server MUST NOT rely on a capability the client did not declare <em>on that call</em>, and must answer <code class="inline">MissingRequiredClientCapabilityError</code> with <code class="inline">data.requiredCapabilities</code> instead of guessing. The <a class="xref" href="/deep-dives/mcp/mcp-revision-2026-07-28">2026-07-28 essay</a> walks the full deletion list and the migration; what matters here is the structural consequence: <strong>negotiation stopped being a thing two parties did and became a claim one party repeats.</strong></p>
+
+    <p>A2A took the opposite road and is worth holding up as the contrast. Its Agent Card is a published document — identity, skills, and a <code class="inline">capabilities</code> block covering interaction modes such as streaming and push notifications — fetched before the caller commits to a request shape. Same three steps, but the announce step is a file you can sign, cache and serve from a CDN rather than a conversation you have. Which is, as the next step argues, roughly where MCP ended up anyway.</p>
   </div>
 
   <div class="step">
     <div class="step-num">STEP 4</div>
-    <h3>Discovery describes ability, not permission.</h3>
+    <h3>Discovery is a cache entry now, and staleness is a normal state.</h3>
 
-    <p>The most consequential conceptual error in this whole area: conflating "the peer says it can do X" with "the peer should be allowed to do X here." Discovery answers <em>what is possible</em>. It says nothing about <em>what is authorized</em>.</p>
+    <p>Deleting the handshake created a problem: if every client re-enumerates on every connection and there are no connections any more, enumeration traffic is unbounded. The revision's answer is to make discovery results explicitly cacheable. Results from <code class="inline">server/discover</code>, <code class="inline">tools/list</code>, <code class="inline">prompts/list</code>, <code class="inline">resources/list</code>, <code class="inline">resources/read</code> and <code class="inline">resources/templates/list</code> are a <code class="inline">CacheableResult</code> and MUST carry two fields:</p>
 
-    <p>A discovered tool list is an advertisement, and the advertiser may be wrong, outdated, or hostile. A server can list a <code class="inline">delete_all</code> tool; discovering it does not mean your host should expose it to the model, and certainly not without consent. The host still owns three decisions discovery cannot make for it: which discovered servers/agents to connect at all, which of their capabilities to surface to the model, and which require explicit user approval before they run.</p>
+    <ul>
+      <li><strong><code class="inline">ttlMs</code></strong> — a freshness hint in milliseconds. Not a guarantee, not a lease. The server is saying "this is probably right for this long", and nothing stops it changing the answer sooner.</li>
+      <li><strong><code class="inline">cacheScope</code></strong> — <code class="inline">"public"</code> or <code class="inline">"private"</code>. Whether a shared intermediary is allowed to cache this response and serve it to somebody else.</li>
+    </ul>
+
+    <p>Read those two fields as a transfer of risk and the design becomes legible. Under a handshake, the capability set was as fresh as the connection and the server owned its accuracy. Under a TTL, the client owns a possibly-wrong copy and the server has disclaimed the window. Work an example, because the numbers are where this stops being abstract:</p>
+
+<pre class="standalone"><span class="c-cm"># A server returns its catalogue with a 15-minute hint.</span>
+{<span class="c-st">"result"</span>: {<span class="c-st">"tools"</span>: [...],
+            <span class="c-st">"ttlMs"</span>: <span class="c-kw">900000</span>,          <span class="c-cm"># 15 min</span>
+            <span class="c-st">"cacheScope"</span>: <span class="c-st">"private"</span>,
+            <span class="c-st">"resultType"</span>: <span class="c-st">"complete"</span>}}
+
+<span class="c-cm"># 10:00:00  client caches 14 tools.</span>
+<span class="c-cm"># 10:02:30  operator removes delete_repo from the server.</span>
+<span class="c-cm"># 10:02:31  the model is still shown 14 tools, delete_repo among them.</span>
+<span class="c-cm"># 10:14:59  ^ still true. 12.5 minutes of a tool that no longer exists.</span>
+<span class="c-cm"># 10:15:00  re-enumerate. 13 tools.</span>
+
+<span class="c-cm"># The call in between does not fail politely as "unknown tool":</span>
+<span class="c-cm"># an unimplemented method is a 404, which an agent loop usually</span>
+<span class="c-cm"># reads as "transport broke", and retries.</span></pre>
+
+    <p>So pick the TTL against the thing that actually changes. A catalogue built from a static code-generated tool set can carry hours; one assembled from per-user integrations, feature flags, or an entitlement check should carry seconds or nothing at all, because the cost of being wrong is an agent confidently planning around a capability it does not have. <a class="xref" href="/operations/agentops/tool-catalog-lifecycle">Tool-catalog lifecycle</a> covers the add/change/remove choreography on the server side; the client-side complement is to treat a post-removal 404 as a cache-invalidation signal and re-enumerate once before surfacing the failure, rather than retrying the dead name until the budget runs out.</p>
 
     <div class="callout warn">
-      <p>Capability discovery is an input to a policy decision, never the decision itself. "It was in <code class="inline">tools/list</code>" is not authorization. Allowlisting, scoping, and consent gates sit <em>above</em> discovery and are mandatory; the threat model and the scoping mechanics live in the Safety &amp; Agentic Security deep-dives. The protocol's contribution is making the option set explicit so policy has something concrete to act on.</p>
+      <p><code class="inline">ttlMs</code> is the server's guess about its own stability, and a removal is exactly the event it cannot predict. Never let a capability whose disappearance is security-relevant — an admin tool, a payment tool, anything gated on an entitlement that can be revoked — live behind a long TTL. Revocation that takes effect in fifteen minutes is not revocation, and <a class="xref" href="/concepts/credential-lifetime">credential lifetime</a> makes the same argument one layer down.</p>
     </div>
+  </div>
 
-    <p>The throughline: discovery plus negotiation is what turns <code class="inline">M × N</code> hard-coded couplings into an <code class="inline">M + N</code> graph that can evolve — announce, enumerate (with schemas), bind, feature-test, and degrade gracefully. It tells you what is <em>possible</em>; deciding what is <em>permitted</em> is a separate, non-negotiable layer that sits on top of everything described here.</p>
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>A public cache scope on a shared gateway is a prompt-injection channel.</h3>
+
+    <p>Now collect the two claims that have been sitting in this essay separately. Discovery metadata is prompt material — tool names and descriptions are fed to the model. And <code class="inline">cacheScope: "public"</code> invites shared intermediaries to store one response and serve it to a different caller. Put them together and a cache-scope bug stops being a correctness problem.</p>
+
+    <p>Most production agent stacks now put something between the client and the servers: a gateway that multiplexes several MCP servers behind one endpoint, enforces allowlists, and — inevitably — caches. That component is exactly the "shared intermediary" <code class="inline">cacheScope</code> is talking about. If a server that tailors its tool list per tenant marks the response <code class="inline">public</code>, the gateway is within its rights to serve tenant A's catalogue to tenant B. The damage is not only that B sees a tool it may not call; it is that B's model is shown A's tool <em>descriptions</em>, which are free text, authored elsewhere, and now inside B's context window.</p>
+
+<pre class="trace"><span class="c-out">tenant A ──> gateway ──> server  (per-tenant catalogue, cacheScope: public)
+                │
+                └─ cached once, keyed by URL, not by principal
+tenant B ──> gateway ──X  served A's tool list + A's descriptions
+                           → A's free text is now in B's prompt</span></pre>
+
+    <p>The rules that follow are short and absolute. A catalogue that varies by caller is <code class="inline">private</code>, always — if the response depends on who asked, it cannot be shared with someone who did not ask. A gateway must key its discovery cache by principal as well as by URL, and must not promote a <code class="inline">private</code> response to a shared tier because it looked identical to another. And when you publish a server for other people to mount, state the scope explicitly rather than inheriting a framework default, because the default is the one nobody audits. <a class="xref" href="/deep-dives/mcp/mcp-tool-poisoning">Tool poisoning</a> has the attack in full, <a class="xref" href="/concepts/ai-gateways">AI gateways</a> the component, and <a class="xref" href="/deep-dives/mcp/mcp-enterprise-managed-authorization">enterprise managed authorization</a> the per-principal catalogue done deliberately.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Discovery describes ability, not permission.</h3>
+
+    <p>The most consequential conceptual error in this whole area survived every protocol revision unscathed: conflating "the peer says it can do X" with "the peer should be allowed to do X here." Discovery answers <em>what is possible</em>. It says nothing about <em>what is authorized</em>.</p>
+
+    <p>A discovered tool list is an advertisement, and the advertiser may be wrong, outdated, or hostile. A server can list a <code class="inline">delete_all</code> tool; discovering it does not mean your host should expose it to the model, and certainly not without consent. The host still owns three decisions discovery cannot make for it: which discovered servers and agents to connect at all, which of their capabilities to surface to the model, and which require explicit approval before they run. That last one is why <a class="xref" href="/deep-dives/tool-capability-design/deferring-the-tool-catalog">deferring the tool catalog</a> is a policy lever and not just a context-budget trick — the catalogue you choose not to enumerate is a catalogue the model cannot plan with.</p>
+
+    <p>The throughline, updated: discovery plus negotiation is what turns <code class="inline">M × N</code> hard-coded couplings into an <code class="inline">M + N</code> graph that can evolve. The 2026-07-28 revision kept that property and changed its accounting — the agreement moved from the connection into every request, and the answer moved from a fact into a cache entry with an expiry. What did not move is the boundary: it still tells you what is <em>possible</em>, and deciding what is <em>permitted</em> is a separate layer that sits on top of everything described here.</p>
+
+    <div class="callout tip">
+      <p>Go and read the <code class="inline">cacheScope</code> your servers actually emit, before you tune anything else. For each MCP server you run or mount, answer two questions: does its tool list vary by caller, and what scope does it return? Any server where the answers are "yes" and <code class="inline">"public"</code> is a live cross-tenant leak, and it is a one-line fix. Then set <code class="inline">ttlMs</code> per catalogue rather than globally — long for a code-generated static set, seconds for anything assembled from entitlements — and make your client re-enumerate once on a 404 before it reports a tool as broken. Those three changes cost an afternoon and remove the two failure modes this essay exists to name.</p>
+    </div>
   </div>
 </section>
