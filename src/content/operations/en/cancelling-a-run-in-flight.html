@@ -1,0 +1,130 @@
+<section class="phase">
+  <div class="phase-num">O46</div>
+  <div class="week">Operation · AgentOps: Deploy &amp; Operate</div>
+  <h2>Cancelling a run in flight.</h2>
+  <p class="goal">Pressing Stop buys you exactly one thing — the tokens that had not been generated yet. It does not unsend the email the agent dispatched four seconds earlier, it does not reliably reach the provider, and in streaming it usually loses the usage record, so the runs you cancel are the runs your cost ledger under-reports. Build the cancel path as its own code path with its own tests, because under the 2026-07-28 MCP revision a flaky network and a deliberate Stop now arrive at your server as the same event.</p>
+
+  <div class="step">
+    <div class="step-num">STEP 1</div>
+    <h3>Three different things get called "cancel".</h3>
+
+    <p>Almost every argument about cancellation is two people using one word for different guarantees. Separate them once and the rest of this page is mechanical.</p>
+
+    <ul>
+      <li><strong>Stop generating.</strong> No more tokens after this instant. This is the only one a Stop button reliably delivers, and only if the abort actually propagates to the provider — see STEP 2.</li>
+      <li><strong>Stop acting.</strong> No further tool calls, no further writes. Distinct from the above, because the agent loop can have a tool call already in flight when the model's stream is cut; killing the stream does not recall the HTTP request your tool handler sent.</li>
+      <li><strong>Undo what happened.</strong> Not cancellation at all. This is compensation, it requires a reverse operation for every forward one, and no runtime gives it to you for free. <a class="xref" href="/operations/agentops/repairing-agent-side-effects">Repairing agent side effects</a> is the page for it, and it is long because the problem is hard.</li>
+    </ul>
+
+    <p>The operational mistake is selling the third to users while shipping the first. A Stop button in a UI reads as undo — people press it the moment they realise the agent misunderstood, and they press it <em>because</em> they want the consequences not to happen. If your agent can send, pay, deploy, or delete, the honest design is either a confirmation gate before the irreversible step or a visible statement of what Stop does and does not reach. <a class="xref" href="/playbooks/agent-ux-and-human-interaction/undo-and-reversibility">Undo and reversibility</a> covers the interface side of this promise; what follows is what the promise costs you underneath.</p>
+
+    <div class="callout">
+      <p>Write down which of the three your Stop button delivers today, then go and check the claim against one real trace. The common finding is that Stop closes the browser's connection to your server, your server stops forwarding bytes to the browser, and nothing else in the chain is aware that anything happened. That is not a cancel; that is a mute.</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 2</div>
+    <h3>Closing the socket is how you tell the provider — and the usage event arrives last.</h3>
+
+    <p>For a streaming completion, the cancel primitive available to you is mostly the connection itself: you abort the request, the TCP connection closes, and the provider stops generating. That works, with two consequences that cost real money and real visibility.</p>
+
+    <p>First, the abort has to travel the whole way. A typical agent deployment has three hops — browser to your server, your server to a gateway, gateway to the provider — and a cancel stops at the first hop that does not propagate it. The classic shape is a server that notices the client went away, stops writing to the response, and leaves its own upstream request running to completion, billed in full, with the output discarded. Every framework and proxy in the path needs checking for this individually; it is not a property you can assume.</p>
+
+    <p>Second, and less obvious: <strong>streaming APIs report token usage in the final event.</strong> Anthropic puts the output count in the trailing <code class="inline">message_delta</code>; OpenAI-compatible endpoints emit a usage chunk only when you set <code class="inline">stream_options.include_usage</code>. Abort before the end and that event never arrives, so the request that cost you money lands in your telemetry with zero tokens attached. Work the arithmetic on a plausible shape:</p>
+
+<pre class="standalone"><span class="c-cm"># Assume: 8k-token prompt, user presses Stop ~600 output tokens in,</span>
+<span class="c-cm"># on 12% of runs. 50,000 runs/month. Prices are illustrative.</span>
+
+in  8,000 tok x 50,000          = 400.0M input tokens   <span class="c-cm"># billed, always</span>
+out   600 tok x  6,000 cancelled =   3.6M output tokens <span class="c-cm"># billed</span>
+                                                        <span class="c-cm"># logged: 0</span>
+
+<span class="c-cm"># Your dashboard's output-token total is short by 3.6M/month, and</span>
+<span class="c-cm"># the gap is invisible because it is a MISSING row, not a wrong one.</span>
+<span class="c-cm"># Reconciling against the provider's invoice is the only way to see it.</span></pre>
+
+    <p>So the fix is two lines of discipline rather than a feature. Propagate the abort signal through every hop and assert it in a test — a request that outlives the client is a bug, not a tidy-up detail. And when the usage event does not arrive, record an estimate rather than nothing: prompt tokens you already know exactly, output tokens you can count from the deltas you received. An estimate flagged as an estimate is reconcilable; a silent zero is a permanent hole in <a class="xref" href="/operations/economics-roi/cost-attribution">cost attribution</a>.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 3</div>
+    <h3>Under MCP 2026-07-28 a disconnect <em>is</em> a cancel.</h3>
+
+    <p>This is the change that makes cancellation an operations topic rather than a client-side detail, and it is easy to miss inside the larger story of the revision going stateless. Three related deletions land together:</p>
+
+    <ul>
+      <li>SSE resumability is gone — the <code class="inline">Last-Event-ID</code> header and event IDs are removed, so a broken stream loses the in-flight request and the client retries with a new request ID.</li>
+      <li>Closing the stream now cancels the request, and servers MUST treat a client disconnect as cancellation.</li>
+      <li><code class="inline">ping</code> is removed, so there is no protocol-level liveness probe to distinguish a slow peer from a gone one.</li>
+    </ul>
+
+    <p>Put those together and the server side of your stack can no longer tell a deliberate Stop from a load balancer timing out an idle connection, a Wi-Fi handover, or a pod rotating during a deploy. They are the same event: the stream closed, therefore cancel. The old world had an answer for the accidental case — reconnect, replay from the last event ID, carry on — and that answer has been deleted on purpose, because it was the resumability machinery that made the transport stateful in the first place. The <a class="xref" href="/deep-dives/mcp/mcp-revision-2026-07-28">2026-07-28 essay</a> has the full deletion list; <a class="xref" href="/deep-dives/mcp/mcp-streamable-http-deep-dive">the Streamable HTTP deep-dive</a> has the transport mechanics.</p>
+
+    <div class="callout warn">
+      <p>The operational consequence is specific: <strong>anything you deploy between a client and an MCP server is now a cancellation source.</strong> An idle-connection timeout shorter than your longest tool call silently cancels long work. Check the value on every proxy, ingress and service mesh in the path, and set it above your slowest legitimate tool — not above your median. A deploy that rotates pods mid-call does the same thing at a worse moment; <a class="xref" href="/operations/agentops/long-lived-sessions-and-deploys">long-lived sessions and deploys</a> is the page for that half.</p>
+    </div>
+
+    <p>The right mental correction is that a retry after a dropped stream is a <em>new request</em>, not a resumption. It gets a new request ID, it re-sends the per-request <code class="inline">_meta</code>, and — critically — the server has no obligation to remember that the first attempt happened. Which brings us to the part that actually hurts.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 4</div>
+    <h3>The tool call that already committed.</h3>
+
+    <p>A cancelled run is not a run that did nothing. It is a run that stopped at an arbitrary point, and the arbitrary point is frequently just after a write. The sequence that produces incidents looks like this, and the timings are the ordinary ones:</p>
+
+<pre class="trace"><span class="c-out">t+0.0s   model emits tool_call: create_refund(order=8841, amount=240.00)
+t+0.1s   handler POSTs to the payments API
+t+0.4s   payments API commits the refund          <span class="c-cm">← the money moved</span>
+t+0.6s   client disconnects (Stop, or a timeout)
+t+0.6s   server treats disconnect as cancellation
+t+0.6s   handler's response is discarded; no tool_result is ever written
+t+0.9s   client retries with a new request ID
+t+1.0s   model, seeing no result, emits create_refund AGAIN</span></pre>
+
+    <p>Two distinct defects are visible there. The refund happened and the trace says it did not, because the <code class="inline">tool_result</code> that would have recorded it was thrown away with the connection. And the retry duplicates it, because the model's context contains a call with no result, which is precisely the state that invites a second attempt. <a class="xref" href="/concepts/retry-amplification">Retry amplification</a> is the general case; this is its cheapest instance.</p>
+
+    <p>The mitigations are unglamorous and they are the whole job:</p>
+
+    <ul>
+      <li><strong>Idempotency keys derived from the call, not from the attempt.</strong> Hash the tool name and arguments, pass it as the downstream idempotency key, and the duplicate refund becomes a no-op that returns the first result. This is the single highest-value change on this page. <a class="xref" href="/operations/agentops/idempotency-and-retries">Idempotency and retries</a> has the key-design detail.</li>
+      <li><strong>Write the intent before the effect.</strong> Persist "about to call create_refund with these arguments" to your own store before the outbound request, and mark it settled after. A cancelled run then leaves a row that says what was attempted, which is the difference between a reconciliation query and an archaeology project.</li>
+      <li><strong>Make the handler finish.</strong> A tool call that has already begun a non-idempotent write should run to completion and record its result even when the caller has gone. Cancellation should prevent the <em>next</em> call, not abandon the current one halfway — abandoning it is how you get committed effects with no record.</li>
+      <li><strong>Separate read cancellation from write cancellation.</strong> Cancelling a search is free and should be instant. Cancelling a payment is not cancellation at all. Annotate your tools accordingly and let the runtime treat the two classes differently; <a class="xref" href="/deep-dives/tool-capability-design/tool-annotations-and-trust">tool annotations</a> is where that metadata belongs.</li>
+    </ul>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 5</div>
+    <h3>Build the cancel path as a path, with tests.</h3>
+
+    <p>Cancellation fails in production because it is almost never exercised in development. The happy path is tested hundreds of times a day by CI; the cancel path is tested when a customer presses Stop. Four tests close most of the gap, and they are cheap to write:</p>
+
+    <ul>
+      <li><strong>Abort mid-stream, assert upstream stopped.</strong> Cancel a completion after the first delta and assert the provider request was aborted — by mock, by proxy log, or by the absence of a full-length upstream response. This is the test that catches the mute-not-cancel bug.</li>
+      <li><strong>Abort mid-tool-call, assert exactly-once.</strong> Cancel while a non-idempotent tool call is in flight, then replay the run, and assert the downstream effect happened once. Without idempotency keys this test fails immediately, which is the point.</li>
+      <li><strong>Abort, assert usage recorded.</strong> Cancel a run and assert your telemetry records non-zero input and output tokens. A zero is the failure.</li>
+      <li><strong>Idle-timeout the connection, assert the same behaviour as Stop.</strong> Since the protocol now equates them, your system should too; a divergence here is a bug that will only appear under load.</li>
+    </ul>
+
+    <p>Note what is deliberately absent from that list: a test that cancellation is fast. Speed is not the property that matters. A cancel that takes 400ms and leaves a consistent ledger is strictly better than one that takes 20ms and loses a refund record, and optimising the wrong one of those is how teams end up with the failure in STEP 4.</p>
+
+    <p>Scope matters too. Cancelling a single model call is a function-level concern; cancelling a run that has fanned out to subagents is a different problem, because each child holds its own in-flight work and its own budget. <a class="xref" href="/deep-dives/multi-agent-systems/terminating-a-multi-agent-run">Terminating a multi-agent run</a> covers the propagation rules, and the distinction from a platform-wide stop lives in <a class="xref" href="/operations/agentops/kill-switches">kill switches</a> — a kill switch is a policy control for an entire deployment, while everything here is one run asking to be left alone.</p>
+  </div>
+
+  <div class="step">
+    <div class="step-num">STEP 6</div>
+    <h3>Cancellation rate is a product signal, not just an ops metric.</h3>
+
+    <p>Once the mechanics are right, the number itself becomes useful. A run a human stopped is a run that was going wrong in a way the human could see before your evals could — which makes the cancellation rate one of the cheapest production quality signals available, and it requires no labelling.</p>
+
+    <p>Instrument three things per cancelled run: <strong>when</strong> it was stopped (token offset and wall-clock), <strong>what the agent was doing</strong> at the moment (which tool, which step), and <strong>what the user did next</strong> (rephrase, retry unchanged, abandon). The distributions answer different questions. Cancels clustered in the first second are a latency or intent problem — the user saw the first sentence and knew it had misread them, which is a prompt or routing fix. Cancels clustered around one tool are that tool being slow, wrong, or frightening. A retry-unchanged after a cancel means the user thinks the system is flaky rather than wrong, and that is usually a timeout you own.</p>
+
+    <p>Feed the first category into <a class="xref" href="/operations/evaluation-and-observability/production-feedback-signals">production feedback signals</a> and the tool-clustered ones into your <a class="xref" href="/operations/evaluation-and-observability/failure-taxonomy-and-triage">failure taxonomy</a>. The cost side belongs with <a class="xref" href="/operations/agentops/timeouts-and-deadline-budgets">deadline budgets</a>, since a deadline is just a cancel you scheduled in advance — and the two should share one implementation, because a system with separate code for "the user stopped it" and "the clock stopped it" will have two sets of bugs.</p>
+
+    <div class="callout tip">
+      <p>Start with one trace, today. Take a single run your users cancelled yesterday and follow it end to end: did the provider request actually abort, does the trace record any tokens, and did every tool call that started also record a result? Most teams find at least one of those three is wrong, and the cheapest repair is almost always the same one — derive an idempotency key from the tool call's name and arguments and thread it to every downstream write. Do that before you touch the UI, because it is the change that makes Stop safe to press.</p>
+    </div>
+  </div>
+</section>
